@@ -69,18 +69,17 @@ the encryption key. The image includes ffmpeg, used to inspect videos and extrac
 
 ### On Proxmox VE (LXC container)
 
-On a Proxmox VE 8 or 9 host, as root, from a checkout of this repository:
+On a Proxmox VE 8 or 9 host, as root:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/KorinBlack/AgentPostGate/main/deploy/proxmox/create-ct.sh)"
+```
+
+Or from a checkout you have reviewed (`--source-dir` installs exactly that code):
 
 ```bash
 git clone https://github.com/KorinBlack/AgentPostGate.git && cd AgentPostGate
 bash deploy/proxmox/create-ct.sh --source-dir .
-```
-
-While the repository is private, clone it with an account that has access (or copy a checkout to the host);
-`--source-dir` installs that code. Once it is public, the one-liner works too:
-
-```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/KorinBlack/AgentPostGate/main/deploy/proxmox/create-ct.sh)"
 ```
 
 The script shows a summary and asks for confirmation. Then it:
