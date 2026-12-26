@@ -1,12 +1,12 @@
-// Settings: general, notification channels, operators, account. Each area is its own view.
+// Settings: general, notification channels, media staging, operators, account. Each area is its own view.
 import { api, asList } from "../api.js";
 import {
   clear, confirmDialog, errorBlock, field, fullTime, h, icon, openDialog, plural, relTime, skeleton,
   switchControl, toast, withBusy,
 } from "../ui.js";
-import { configPayload, renderConfigFields, splitConfig } from "./config-fields.js";
+import { configPayload, renderConfigFields, secretField, secretPayload, secretState, splitConfig } from "./config-fields.js";
 
-const TITLES = { general: "General", notifications: "Notifications", operators: "Operators", account: "Account" };
+const TITLES = { general: "General", notifications: "Notifications", staging: "Media staging", operators: "Operators", account: "Account" };
 
 // Fallback when the server's meta doesn't list events (SPEC section 6).
 const DEFAULT_EVENTS = [
@@ -21,6 +21,9 @@ const DEFAULT_EVENTS = [
   { type: "quarantine.held", label: "Text held in quarantine" },
   { type: "post_change.created", label: "Agent proposed a change to a published post" },
   { type: "post_change.failed", label: "Change to a published post failed" },
+  { type: "profile.token_invalid", label: "Official API token refused by Meta" },
+  { type: "profile.token_refresh_failed", label: "Official API token could not be refreshed" },
+  { type: "staging.reauth_required", label: "Google Drive media staging needs a new authorization" },
 ];
 const SHORT = {
   "post.created": "New post",
@@ -34,6 +37,9 @@ const SHORT = {
   "quarantine.held": "Held text",
   "post_change.created": "Change to review",
   "post_change.failed": "Change failed",
+  "profile.token_invalid": "Token refused",
+  "profile.token_refresh_failed": "Token refresh failed",
+  "staging.reauth_required": "Staging re-authorization",
 };
 const metaEvents = (meta) => (Array.isArray(meta?.events) && meta.events.length ? meta.events : DEFAULT_EVENTS);
 /** Notification events [{type, label}] from the server's meta (fallback: SPEC sections 6 and 9). */
@@ -80,7 +86,7 @@ export function createSettings(app, route) {
 
   function show(r) {
     current?.destroy?.();
-    const factory = { general: generalView, notifications: r.id ? channelEditor : channelsView, operators: operatorsView, account: accountView }[r.section];
+    const factory = { general: generalView, notifications: r.id ? channelEditor : channelsView, staging: stagingView, operators: operatorsView, account: accountView }[r.section];
     current = factory(app, r);
     clear(root, current.el);
     app.setTitle(TITLES[r.section]);
@@ -490,6 +496,171 @@ function channelEditor(app, r) {
       bar.el,
     );
     if (isNew) queueMicrotask(() => name.focus());
+  }
+  load();
+  return { el, canLeave: () => !dirty };
+}
+
+// =========================================================================== media staging (Google Drive)
+function stagingView() {
+  const el = h("div", { class: "pane" });
+  el.style.height = "100%";
+  let dirty = false;
+  let lastResult = null;
+  clear(el, loadingPage("Media staging"));
+
+  function statusLine(st) {
+    if (st.needs_reauth) {
+      return h("span", { class: "result-line error", role: "status" }, icon("alert"), "Google refused the stored authorization (it expired or was revoked). Publishing through the official API is blocked until you authorize again below.");
+    }
+    if (st.ready) return h("span", { class: "result-line ok" }, icon("check"), `Authorized${st.authorized_at ? ` ${relTime(st.authorized_at)}` : ""}. Ready to stage media.`);
+    if (st.configured) return h("span", { class: "muted small" }, "OAuth client saved. Authorize Google Drive to finish.");
+    return h("span", { class: "muted small" }, "Not set up. Profiles on the official Instagram API cannot publish until it is.");
+  }
+
+  async function load() {
+    let st;
+    try {
+      st = await api.get("api/admin/staging");
+    } catch (err) {
+      clear(el, pageShell(h("h1", {}, "Media staging"), null, errorBlock("Couldn't load the staging settings.", err.message, load)));
+      return;
+    }
+    render(st);
+  }
+
+  function render(st) {
+    const model = { client_id: st.client_id || "", client_secret: secretState(st.client_secret), url_template: st.url_template || "" };
+    const subline = st.needs_reauth ? "Needs a new authorization" : st.ready ? "Google Drive · ready" : "Google Drive · not ready";
+
+    const clientId = h("input", { class: "input mono", id: "staging-client-id", value: model.client_id, autocomplete: "off", spellcheck: "false", placeholder: "1234567890-abc.apps.googleusercontent.com" });
+    clientId.addEventListener("input", () => { model.client_id = clientId.value.trim(); mark(); });
+    const template = h("input", { class: "input mono", id: "staging-template", value: model.url_template, autocomplete: "off", spellcheck: "false", placeholder: st.url_template_default || "" });
+    template.addEventListener("input", () => { model.url_template = template.value.trim(); mark(); });
+
+    const bar = saveBar("All changes saved", async () => {
+      try {
+        const saved = await api.put("api/admin/staging", {
+          client_id: model.client_id,
+          client_secret: secretPayload(model.client_secret),
+          url_template: model.url_template,
+        });
+        dirty = false;
+        toast("Staging settings saved.");
+        render(saved);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    function mark() {
+      dirty = true;
+      setDirty(bar, true, "");
+    }
+
+    // Authorization: open Google's consent, then paste the address the browser was sent to.
+    const authorize = h("button", { class: `btn${st.needs_reauth ? " primary" : ""}`, type: "button", disabled: !st.configured }, st.authorized ? "Authorize again" : "Authorize Google Drive");
+    const codeInput = h("input", { class: "input mono", id: "staging-code", autocomplete: "off", spellcheck: "false", placeholder: "http://localhost:1/?state=…&code=…", "aria-describedby": "staging-code-help" });
+    const complete = h("button", { class: "btn primary", type: "button" }, "Finish authorization");
+    const pendingBox = h(
+      "div",
+      { class: `section${st.authorization_pending ? "" : " hidden"}` },
+      field({
+        label: "Redirected address",
+        control: codeInput,
+        id: "staging-code",
+        help: "After you allow access, the browser opens an address on localhost that does not load. Copy that whole address from the address bar and paste it here.",
+      }),
+      h("div", {}, complete),
+    );
+    authorize.addEventListener("click", () =>
+      withBusy(authorize, async () => {
+        if (dirty) { toast("Save your changes first.", "error"); return; }
+        try {
+          const res = await api.post("api/admin/staging/authorize");
+          window.open(res.url, "_blank", "noopener");
+          pendingBox.classList.remove("hidden");
+          codeInput.focus();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }),
+    );
+    complete.addEventListener("click", () =>
+      withBusy(complete, async () => {
+        if (!codeInput.value.trim()) { codeInput.focus(); return; }
+        try {
+          const saved = await api.post("api/admin/staging/authorize/complete", { code: codeInput.value.trim() });
+          toast("Google Drive authorized.");
+          lastResult = null;
+          render(saved);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }),
+    );
+    const disconnect = h("button", { class: "text-btn danger", type: "button" }, "Disconnect");
+    disconnect.addEventListener("click", async () => {
+      const ok = await confirmDialog({ title: "Disconnect Google Drive?", message: "The gate forgets the authorization. Profiles on the official API cannot publish until you authorize again.", confirmLabel: "Disconnect", danger: true });
+      if (!ok) return;
+      try {
+        render(await api.post("api/admin/staging/disconnect"));
+        toast("Google Drive disconnected.");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    const test = h("button", { class: "btn", type: "button", disabled: !st.ready }, "Test staging");
+    const resultBox = h("div", {});
+    const renderResult = () => {
+      const r = lastResult || (st.last_test ? { ...st.last_test, old: true } : null);
+      clear(resultBox, r
+        ? h("span", { class: `result-line ${r.ok ? "ok" : "error"}`, role: "status" }, icon(r.ok ? "check" : "alert"), `${r.message || (r.ok ? "Staging works." : "The test failed.")}${r.old && r.at ? ` (${relTime(r.at)})` : ""}`)
+        : h("span", { class: "muted small" }, "Uploads a tiny JPEG, fetches it from its public URL as Meta would, compares the bytes and removes it."));
+    };
+    renderResult();
+    test.addEventListener("click", () =>
+      withBusy(test, async () => {
+        try {
+          const res = await api.post("api/admin/staging/test");
+          lastResult = res;
+          if (res.staging) { render(res.staging); return; }
+        } catch (err) {
+          lastResult = { ok: false, message: err.message };
+        }
+        renderResult();
+      }),
+    );
+
+    clear(
+      el,
+      h(
+        "div",
+        { class: "page" },
+        h(
+          "div",
+          { class: "page-inner" },
+          h("div", { class: "page-head" }, h("h1", {}, "Media staging"), h("p", { class: "subline" }, subline)),
+          h("p", { class: "muted" }, "The official Instagram API does not accept uploads: Meta downloads every photo and video from a public URL. The gate puts each file in a private Google Drive folder, shares it by link only while Meta fetches it, then deletes it. Profiles on the Instagram app API do not use this."),
+          section("Status", null, [
+            statusLine(st),
+            st.last_error && !st.ready ? h("span", { class: "muted small" }, `Last error: ${st.last_error}`) : null,
+            h("span", { class: "muted small" }, `${plural(st.staged_files || 0, "file")} staged right now. Leftovers older than ${st.ttl_min} minutes are removed automatically.`),
+          ]),
+          section("OAuth client", "Create an OAuth client of type “Desktop app” in Google Cloud, with the Google Drive API enabled and the consent screen in production. See the README.", [
+            field({ label: "Client id", control: clientId, id: "staging-client-id" }),
+            secretField({ id: "staging-client-secret", label: "Client secret", state: model.client_secret, placeholder: "Paste the client secret", help: "Stored encrypted and never shown again.", onChange: mark }),
+            field({ label: "Public URL template", control: template, id: "staging-template", help: `Where Meta downloads a shared file; {id} is the Drive file id. Leave empty for the default (${st.url_template_default}).` }),
+          ]),
+          section("Authorization", "Grants the gate the drive.file scope only: it sees nothing in the Drive except the files it created itself.", [
+            h("div", { class: "title-row" }, authorize, st.authorized ? disconnect : null),
+            pendingBox,
+          ]),
+          section("Test", null, [h("div", { class: "title-row" }, test), resultBox]),
+        ),
+      ),
+      bar.el,
+    );
   }
   load();
   return { el, canLeave: () => !dirty };

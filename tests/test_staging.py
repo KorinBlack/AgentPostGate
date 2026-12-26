@@ -142,6 +142,7 @@ def test_invalid_grant_marks_reauthorization(admin, client, ctx, google, hooks):
     status = admin.get("/api/admin/staging").json()
     assert status["needs_reauth"] is True and status["ready"] is False and "invalid_grant" in status["last_error"]
     assert hooks.events() == ["staging.reauth_required"]  # once, not per publication
+    assert admin.get("/api/admin/summary").json()["alerts"]["staging_reauth"] is True
     assert admin.get(f"/api/admin/profiles/{profile.id}").json()["graph"]["stager_ready"] is False
     google.refresh_error = None
     url = admin.post("/api/admin/staging/authorize").json()["url"]

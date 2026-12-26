@@ -494,6 +494,7 @@ def test_token_refresh_failure_notifies_once_per_retry_window(admin, client, ctx
     assert payload["dashboard_url"] is None or payload["dashboard_url"].endswith(f"/#/profiles/{profile.id}")
     view = admin.get(f"/api/admin/profiles/{profile.id}").json()["graph"]
     assert "Error validating" in view["token_refresh_error"]
+    assert admin.get("/api/admin/summary").json()["alerts"] == {"staging_reauth": False, "profile_tokens": 1}
 
 
 def test_invalid_token_on_use_is_reported_once(admin, client, ctx, meta, hooks):

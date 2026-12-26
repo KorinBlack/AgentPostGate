@@ -68,7 +68,7 @@ function parseRoute(hash) {
   if ((m = hash.match(new RegExp(`^#/profiles(?:/${ID})?/?$`)))) return { view: "profiles", id: decodeId(m[1]) };
   if ((m = hash.match(new RegExp(`^#/agents(?:/${ID})?/?$`)))) return { view: "agents", id: decodeId(m[1]) };
   // #/settings/notifications/new?profile=<id> opens the channel editor with that profile preselected
-  if ((m = hash.match(/^#\/settings(?:\/(general|notifications|operators|account))?(?:\/(new|\d+))?\/?(?:\?profile=(\d+))?$/))) {
+  if ((m = hash.match(/^#\/settings(?:\/(general|notifications|staging|operators|account))?(?:\/(new|\d+))?\/?(?:\?profile=(\d+))?$/))) {
     return { view: "settings", section: m[1] || "general", id: m[2] || null, profileId: m[3] || null };
   }
   return null;
@@ -144,19 +144,20 @@ function themeSwitch() {
 }
 
 function renderShell() {
-  const badges = { posts: badge(), interactions: badge(), quarantine: badge() };
+  const badges = { posts: badge(), interactions: badge(), quarantine: badge(), profiles: badge(), settings: badge() };
   const links = {
     posts: navLink("#/posts", "posts", "Posts", badges.posts.el),
     interactions: navLink("#/interactions", "interactions", "Interactions", badges.interactions.el),
     quarantine: navLink("#/quarantine", "shield", "Quarantine", badges.quarantine.el),
     calendar: navLink("#/calendar", "calendar", "Calendar"),
-    profiles: navLink("#/profiles", "profiles", "Profiles"),
+    profiles: navLink("#/profiles", "profiles", "Profiles", badges.profiles.el),
     agents: navLink("#/agents", "bot", "Agents"),
-    settings: navLink("#/settings/general", "settings", "Settings"),
+    settings: navLink("#/settings/general", "settings", "Settings", badges.settings.el),
   };
   const sub = {
     general: h("a", { class: "nav-item", href: "#/settings/general" }, "General"),
     notifications: h("a", { class: "nav-item", href: "#/settings/notifications" }, "Notifications"),
+    staging: h("a", { class: "nav-item", href: "#/settings/staging" }, "Media staging"),
     operators: h("a", { class: "nav-item", href: "#/settings/operators" }, "Operators"),
     account: h("a", { class: "nav-item", href: "#/settings/account" }, "Account"),
   };
@@ -311,6 +312,16 @@ async function refreshStats() {
       });
       const held = num(summary.quarantine?.held);
       setBadge(shell.badges.quarantine, { count: held, label: countText(held, "text held", "texts held") });
+      const tokens = num(summary.alerts?.profile_tokens);
+      setBadge(shell.badges.profiles, {
+        count: 0, label: "", failed: tokens,
+        failedLabel: countText(tokens, "profile has an official API token problem", "profiles have an official API token problem"),
+      });
+      shell.badges.profiles.alert.textContent = tokens ? `${tokens} ${tokens === 1 ? "token" : "tokens"}` : "";
+      const reauth = Boolean(summary.alerts?.staging_reauth);
+      setBadge(shell.badges.settings, { count: 0, label: "", failed: reauth ? 1 : 0, failedLabel: "Google Drive media staging needs a new authorization" });
+      shell.badges.settings.alert.textContent = reauth ? "Re-authorize" : "";
+      shell.sub.staging.classList.toggle("needs-attention", reauth);
       const waiting = waitingCount(summary);
       shell.menuCount.textContent = waiting ? String(waiting) : "";
       shell.menuCount.classList.toggle("hidden", !waiting);

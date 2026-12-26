@@ -81,3 +81,53 @@ export function splitConfig(config) {
   const { __secrets_set__: secretsSet = [], ...values } = config || {};
   return { values, secretsSet };
 }
+
+/** Model for a write-only secret: the server only says whether one is stored and its last 4 characters. */
+export function secretState(hint) {
+  return { set: Boolean(hint?.configured), last4: hint?.last4 || null, input: "", clear: false };
+}
+
+/** Payload value for a write-only secret: "" keeps the stored one, null clears it, a string replaces it. */
+export function secretPayload(state) {
+  if (state.clear) return null;
+  return state.input || "";
+}
+
+/**
+ * A write-only secret input (token, client secret…): a state pill (stored ····abcd / will be replaced / will be
+ * cleared), a password input for a replacement and a toggle to clear the stored value.
+ * @param {{id: string, label: string, help?: string, state: object, placeholder?: string, onChange: () => void}} opts
+ */
+export function secretField({ id, label, help, state, placeholder = "Paste the value", onChange }) {
+  const input = h("input", { class: "input mono", type: "password", id, autocomplete: "new-password", spellcheck: "false", "aria-describedby": help ? `${id}-help` : null });
+  input.value = state.input;
+  const pill = h("span", { class: "pill" });
+  const clearBtn = h("button", { class: "text-btn danger", type: "button" });
+  const render = () => {
+    let text = state.set ? `Stored${state.last4 ? ` ····${state.last4}` : ""}` : "Not set";
+    let cls = state.set ? "pill ok" : "pill pending";
+    if (state.clear) { text = "Will be cleared"; cls = "pill error"; }
+    else if (state.input) { text = state.set ? "Will be replaced" : "Will be stored"; cls = "pill sending"; }
+    pill.className = cls;
+    pill.textContent = text;
+    input.disabled = state.clear;
+    input.placeholder = state.clear ? "Cleared on save" : state.set ? "Stored. Paste a new value to replace it." : placeholder;
+    clearBtn.classList.toggle("hidden", !state.set);
+    clearBtn.textContent = state.clear ? "Keep the stored value" : "Clear";
+  };
+  input.addEventListener("input", () => { state.input = input.value.trim(); render(); onChange(); });
+  clearBtn.addEventListener("click", () => {
+    state.clear = !state.clear;
+    if (state.clear) { state.input = ""; input.value = ""; }
+    render();
+    onChange();
+  });
+  render();
+  return h(
+    "div",
+    { class: "field" },
+    h("div", { class: "label-row" }, h("label", { for: id }, label), pill, h("span", { class: "spacer" }), clearBtn),
+    input,
+    help ? h("div", { class: "help", id: `${id}-help` }, help) : null,
+  );
+}

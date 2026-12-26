@@ -339,6 +339,8 @@ def graph_view(db: Session, profile: Profile, secrets=None) -> dict[str, Any]:
         "token_refresh_error": state.get("last_error"),
         "token_refresh_attempt_at": state.get("last_attempt_at"),
         "token_invalid": state.get("invalid"),
+        "token_never_expires": bool(state.get("never_expires")),
+        "token_verified_at": state.get("verified_at"),
         "user_id": profile.graph_user_id,
         "app_id": profile.graph_app_id,
         "app_secret": secret_hint(secrets, profile.graph_app_secret),

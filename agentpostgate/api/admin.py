@@ -17,6 +17,7 @@ from ..errors import ApiError
 from ..fields import describe
 from ..gdrive import StagingError
 from ..instagram.device import DeviceProfile
+from ..staging import stager_status
 from ..models import (
     ActionRequest,
     ActionStatus,
@@ -142,6 +143,16 @@ def summary(db: Session = Depends(get_db)) -> dict[str, Any]:
         "post_changes": {s: c.get(s, 0) for s in (ChangeStatus.PENDING, ChangeStatus.FAILED)},
         "corrections": {"requested": db.scalar(select(func.count(PostRequest.id)).where(
             func.json_extract(PostRequest.correction, "$.status") == "requested")) or 0},
+        "alerts": _alerts(db),
+    }
+
+
+def _alerts(db: Session) -> dict[str, Any]:
+    """Setup problems that block the official API: shown on the Profiles and Settings navigation."""
+    graph_states = db.scalars(select(Profile.graph_state).where(Profile.backend == "graph")).all()
+    return {
+        "staging_reauth": stager_status(db)["needs_reauth"],
+        "profile_tokens": sum(1 for st in graph_states if st and (st.get("invalid") or st.get("last_error"))),
     }
 
 

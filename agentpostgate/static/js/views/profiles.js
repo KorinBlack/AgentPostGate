@@ -3,12 +3,19 @@
 // API keys belong to agents (views/agents.js).
 import { api, asList } from "../api.js";
 import {
-  clear, confirmDialog, errorBlock, field, h, icon, nextId, plural, relTime, skeleton, switchControl, toast,
+  clear, confirmDialog, errorBlock, field, fullTime, h, icon, nextId, plural, relTime, skeleton, switchControl, toast,
   withBusy,
 } from "../ui.js";
+import { secretField, secretPayload, secretState } from "./config-fields.js";
 import { notificationEvents, shortEventLabel } from "./settings.js";
 
 const FALLBACK_TYPES = ["like", "unlike", "follow", "unfollow", "comment", "reply", "dm", "delete_comment"];
+// What each backend can do (the server publishes the same in /api/admin/meta "backends").
+const FALLBACK_BACKENDS = {
+  app: { actions: FALLBACK_TYPES, changes: ["edit_caption", "archive", "unarchive", "delete", "pin_comment"], label: "Instagram app API" },
+  "graph:instagram": { actions: ["comment", "reply", "dm", "delete_comment"], changes: ["pin_comment"], label: "official Instagram API (Instagram Login)" },
+  "graph:facebook": { actions: ["comment", "reply", "dm", "delete_comment"], changes: ["pin_comment", "delete"], label: "official Instagram API (Facebook Login)" },
+};
 const FALLBACK_POLICIES = {
   like: { mode: "direct", daily_cap: null },
   unlike: { mode: "direct", daily_cap: null },
@@ -49,6 +56,12 @@ function actionTypes(meta) {
   return Array.isArray(meta?.action_types) && meta.action_types.length ? meta.action_types : FALLBACK_TYPES;
 }
 
+/** Capabilities of the backend currently picked in the editor (saved or not). */
+function backendCaps(meta, m) {
+  const key = m.backend === "graph" ? `graph:${m.graph_flavor === "facebook" ? "facebook" : "instagram"}` : "app";
+  return meta?.backends?.[key] || FALLBACK_BACKENDS[key];
+}
+
 function policiesFrom(meta, source) {
   const defaults = meta?.default_policies || FALLBACK_POLICIES;
   const out = {};
@@ -83,6 +96,14 @@ function blankModel(meta) {
     saved_notify_mode: "add",
     agents: [],
     notifications: null,
+    backend: meta?.backend_default === "graph" ? "graph" : "app",
+    saved_backend: null,
+    graph_flavor: "instagram",
+    graph_token: secretState(null),
+    graph_app_id: "",
+    graph_app_secret: secretState(null),
+    graph: null,
+    ai_label: true,
   };
 }
 
@@ -118,6 +139,14 @@ function modelFrom(meta, p) {
     saved_notify_mode: notifyModeOf(p),
     agents: Array.isArray(p.agents) ? p.agents : [],
     notifications: p.notifications || null,
+    backend: p.backend === "graph" ? "graph" : "app",
+    saved_backend: p.backend === "graph" ? "graph" : "app",
+    graph_flavor: p.graph?.flavor === "facebook" ? "facebook" : "instagram",
+    graph_token: secretState(p.graph?.token),
+    graph_app_id: p.graph?.app_id || "",
+    graph_app_secret: secretState(p.graph?.app_secret),
+    graph: p.graph || null,
+    ai_label: p.ai_label !== false,
   };
 }
 
@@ -211,12 +240,15 @@ export function createProfiles(app, route) {
         const agents = Array.isArray(p.agents) ? p.agents : null;
         const selected = String(p.id) === s.id;
         const ig = p.instagram || {};
+        const graph = p.backend === "graph";
         const info = [
           ig.expected_username ? `@${ig.expected_username}` : "No account",
+          graph ? "official API" : null,
           ig.dry_run ? "dry run" : null,
           agents ? (agents.length ? plural(agents.length, "agent") : "no agents") : null,
           notifyModeOf(p) === "replace" ? "own channels only" : null,
         ].filter(Boolean).join(" · ");
+        const credentialsSet = graph ? Boolean(p.graph?.token?.configured) : Boolean(ig.session_set);
         return h(
           "a",
           { class: `entity-row${selected ? " selected" : ""}`, href: `#/profiles/${encodeURIComponent(p.id)}`, role: "listitem", "aria-current": selected ? "true" : null },
@@ -225,8 +257,9 @@ export function createProfiles(app, route) {
             { class: "name" },
             h("span", {}, p.name),
             p.enabled ? null : h("span", { class: "pill" }, "Disabled"),
-            p.account?.error ? h("span", { class: "pill error", title: p.account.error }, "Session error") : null,
-            !ig.session_set ? h("span", { class: "pill pending" }, "No session") : null,
+            p.account?.error ? h("span", { class: "pill error", title: p.account.error }, graph ? "Token error" : "Session error") : null,
+            !credentialsSet ? h("span", { class: "pill pending" }, graph ? "No token" : "No session") : null,
+            graph && p.graph?.token_refresh_error ? h("span", { class: "pill error", title: p.graph.token_refresh_error }, "Refresh failed") : null,
           ),
           h("span", { class: "meta" }, info),
         );
@@ -323,7 +356,9 @@ export function createProfiles(app, route) {
       ]),
     );
 
-    inner.append(section("Instagram account", "The session stays on the server, encrypted. Agents never see it.", instagramBody(m)));
+    inner.append(section("Instagram account", m.backend === "graph"
+      ? "The access token stays on the server, encrypted. Agents never see it."
+      : "The session stays on the server, encrypted. Agents never see it.", instagramBody(m)));
     inner.append(section("Policies", "What agents may do on their own on this account. Direct actions run within the daily cap; review actions wait in Interactions; off refuses them. Caps are shared by all the agents of the profile.", [policiesBody(m)]));
     inner.append(section("Inbound filter", "Scans comments, messages, bios and captions for prompt injection before agents read them. Held texts go to Quarantine.", inboundBody(m)));
 
@@ -334,15 +369,30 @@ export function createProfiles(app, route) {
         field({ label: "Required text", control: disclosure, help: "Posts without it are refused on submit. Leave empty to require nothing." }),
       ]),
     );
+    const graphBackend = m.backend === "graph";
+    const accessibility = [
+      switchControl({
+        label: "Auto captions on reels",
+        description: graphBackend
+          ? "Not available with the official Instagram API: reels are published without auto-generated captions."
+          : "Instagram transcribes the speech of each reel into captions viewers can turn on, as the app does by default. Each post can override it, for example when the video already has captions burned in.",
+        checked: graphBackend ? false : m.auto_captions,
+        disabled: graphBackend,
+        onChange: (v) => { m.auto_captions = v; markDirty(); },
+      }),
+    ];
+    if (graphBackend) {
+      accessibility.push(switchControl({
+        label: "Label posts as AI-generated",
+        description: "Sends Instagram's AI label (is_ai_generated) with every publication; a carousel gets it once, on the album. On by default.",
+        checked: m.ai_label,
+        onChange: (v) => { m.ai_label = v; markDirty(); },
+      }));
+    }
     inner.append(
-      section("Accessibility", "Alt texts are written per post. Captions for reels can be generated by Instagram.", [
-        switchControl({
-          label: "Auto captions on reels",
-          description: "Instagram transcribes the speech of each reel into captions viewers can turn on, as the app does by default. Each post can override it, for example when the video already has captions burned in.",
-          checked: m.auto_captions,
-          onChange: (v) => { m.auto_captions = v; markDirty(); },
-        }),
-      ]),
+      section(graphBackend ? "Accessibility and AI label" : "Accessibility", graphBackend
+        ? "Alt texts are written per post and sent for photos and carousel images. The official API takes no alt text for reels."
+        : "Alt texts are written per post. Captions for reels can be generated by Instagram.", accessibility),
     );
 
     if (m.id) {
@@ -382,7 +432,122 @@ export function createProfiles(app, route) {
   }
 
   // ------------------------------------------------------------------ instagram
+  /** Re-render the editor after a choice that changes which fields exist, keeping the scroll position. */
+  function rerenderEditor() {
+    const top = editor.querySelector(".page")?.scrollTop || 0;
+    renderEditor();
+    const page = editor.querySelector(".page");
+    if (page) page.scrollTop = top;
+  }
+
+  function backendBody(m) {
+    const select = h(
+      "select",
+      { class: "select", id: "ig-backend", "aria-describedby": "ig-backend-help" },
+      h("option", { value: "app" }, "Instagram app API (logged-in session)"),
+      h("option", { value: "graph" }, "Official Instagram API (access token)"),
+    );
+    select.value = m.backend;
+    select.addEventListener("change", () => {
+      m.backend = select.value;
+      s.testResult = null;
+      markDirty();
+      rerenderEditor();
+    });
+    const help = m.backend === "graph"
+      ? "Meta's Instagram Platform API for professional accounts. Publishing, comments, replies and messages within 24 hours of the person's last message; no likes, follows, caption edits or archive."
+      : "The private API the Instagram app uses, with an exported session. Everything the gate offers is available.";
+    return h(
+      "div",
+      { class: "field" },
+      h("label", { for: "ig-backend" }, "Connection"),
+      select,
+      h("div", { class: "help", id: "ig-backend-help" }, help),
+      m.id && m.saved_backend && m.saved_backend !== m.backend
+        ? h("div", { class: "result-line error small" }, icon("alert"), "Switching the connection clears the last account check. Posts and interactions already queued will use the new one.")
+        : null,
+    );
+  }
+
+  function graphFields(m) {
+    const flavor = h(
+      "select",
+      { class: "select", id: "ig-flavor", "aria-describedby": "ig-flavor-help" },
+      h("option", { value: "instagram" }, "Instagram Login (graph.instagram.com)"),
+      h("option", { value: "facebook" }, "Facebook Login for Business (graph.facebook.com)"),
+    );
+    flavor.value = m.graph_flavor;
+    flavor.addEventListener("change", () => { m.graph_flavor = flavor.value; s.testResult = null; markDirty(); rerenderEditor(); });
+    const out = [
+      h(
+        "div",
+        { class: "field" },
+        h("label", { for: "ig-flavor" }, "Login flavour"),
+        flavor,
+        h("div", { class: "help", id: "ig-flavor-help" }, m.graph_flavor === "facebook"
+          ? "The Instagram account is linked to a Facebook Page. Reel videos are uploaded directly to Meta; photos still need media staging. Published posts can be deleted."
+          : "The Instagram account logs in directly, no Facebook Page needed. Every photo and video is fetched by Meta from a staged public URL."),
+      ),
+      secretField({
+        id: "ig-graph-token",
+        label: "Access token",
+        help: m.graph_flavor === "facebook"
+          ? "A user access token with instagram_basic, instagram_content_publish, instagram_manage_comments, instagram_manage_messages, pages_show_list and pages_read_engagement. With the app id and secret below, Verify exchanges it for a long-lived one."
+          : "A long-lived Instagram user token with instagram_business_basic, instagram_business_content_publish, instagram_business_manage_comments and instagram_business_manage_messages. Stored encrypted and never shown again.",
+        state: m.graph_token,
+        placeholder: "Paste the access token",
+        onChange: () => { s.testResult = null; markDirty(); },
+      }),
+    ];
+    if (m.graph_flavor === "facebook") {
+      const appId = h("input", { class: "input mono", id: "ig-app-id", value: m.graph_app_id, inputmode: "numeric", maxlength: "64", autocomplete: "off", spellcheck: "false", placeholder: "123456789012345" });
+      appId.addEventListener("input", () => { m.graph_app_id = appId.value.trim(); markDirty(); });
+      out.push(
+        field({ label: "Meta app id", control: appId, help: "App Dashboard › App settings › Basic. Needed, with the secret, to extend and refresh the token." }),
+        secretField({
+          id: "ig-app-secret",
+          label: "Meta app secret",
+          help: "Stored encrypted. Used only to exchange the token for a long-lived one and to read its expiry.",
+          state: m.graph_app_secret,
+          placeholder: "Paste the app secret",
+          onChange: markDirty,
+        }),
+      );
+    }
+    return out;
+  }
+
+  function tokenStatus(m) {
+    const g = m.graph;
+    if (!m.id || !g || m.saved_backend !== "graph") return h("span", { class: "muted small" }, "Save the profile to verify the token.");
+    if (!g.token?.configured) return h("span", { class: "muted small" }, "No token stored.");
+    const lines = [];
+    if (g.token_invalid) lines.push(h("span", { class: "result-line error" }, icon("alert"), `Meta refused the token: ${g.token_invalid}`));
+    if (g.token_refresh_error) {
+      lines.push(h("span", { class: "result-line error" }, icon("alert"), `Last refresh failed${g.token_refresh_attempt_at ? ` ${relTime(g.token_refresh_attempt_at)}` : ""}: ${g.token_refresh_error}`));
+    }
+    let expiry;
+    if (g.token_never_expires) expiry = "The token does not expire.";
+    else if (g.token_expires_at) {
+      expiry = `${g.token_expires_estimated ? "Expires about" : "Expires"} ${relTime(g.token_expires_at)} (${fullTime(g.token_expires_at)})${g.token_expires_estimated ? ", estimated: Meta does not report it" : ""}.`;
+    } else expiry = "Expiry unknown.";
+    if (g.token_refreshed_at) expiry += ` Refreshed ${relTime(g.token_refreshed_at)}; the gate refreshes it after 30 days or 10 days before it expires.`;
+    lines.push(h("span", { class: "muted small" }, expiry));
+    if (g.user_id) lines.push(h("span", { class: "muted small" }, `Instagram account id ${g.user_id}.`));
+    if (g.stager_ready === false) {
+      lines.push(h(
+        "span",
+        { class: "result-line error" },
+        icon("alert"),
+        m.graph_flavor === "facebook" ? "Media staging is not ready: photos and carousels cannot be published (reels can). " : "Media staging is not ready: nothing can be published. ",
+        h("a", { href: "#/settings/staging" }, "Set it up in Settings › Media staging"),
+      ));
+    }
+    return h("div", { class: "section" }, lines);
+  }
+
   function instagramBody(m) {
+    const graph = m.backend === "graph";
     const user = h("input", { class: "input", value: m.expected_username, maxlength: "30", autocomplete: "off", autocapitalize: "none", spellcheck: "false", placeholder: "username" });
     user.addEventListener("input", () => { m.expected_username = user.value.trim().replace(/^@/, ""); s.testResult = null; markDirty(); renderAccount(); });
     const userField = h(
@@ -390,7 +555,7 @@ export function createProfiles(app, route) {
       { class: "field" },
       h("label", { for: "ig-user" }, "Expected username"),
       h("div", { class: "input-group addon" }, h("span", { class: "addon-text", "aria-hidden": "true" }, "@"), user),
-      h("div", { class: "help", id: "ig-user-help" }, "The gate refuses to work if the session belongs to a different account."),
+      h("div", { class: "help", id: "ig-user-help" }, graph ? "The gate refuses a token that belongs to a different account." : "The gate refuses to work if the session belongs to a different account."),
     );
     user.id = "ig-user";
     user.setAttribute("aria-describedby", "ig-user-help");
@@ -471,10 +636,58 @@ export function createProfiles(app, route) {
 
     // Account status + test
     const accountBox = h("div", { class: "section" });
+    /** Apply a profile returned by the verify/refresh endpoints without losing unsaved edits elsewhere. */
+    function adoptProfile(saved) {
+      if (!saved) return;
+      const index = s.profiles.findIndex((p) => String(p.id) === String(saved.id));
+      if (index >= 0) s.profiles[index] = saved;
+      m.account = saved.account || null;
+      m.graph = saved.graph || null;
+      if (!s.dirty) {
+        const fresh = modelFrom(meta, saved);
+        m.graph_token = fresh.graph_token;
+        m.graph_app_secret = fresh.graph_app_secret;
+      }
+      renderList();
+    }
+    function graphButtons() {
+      const verify = h("button", { class: "btn", type: "button", disabled: !m.id }, "Verify token");
+      verify.addEventListener("click", () =>
+        withBusy(verify, async () => {
+          if (s.dirty) {
+            s.testResult = { ok: false, message: "Save your changes first: Verify uses the saved token." };
+          } else {
+            try {
+              const res = await api.post(`api/admin/profiles/${encodeURIComponent(m.id)}/graph/verify`);
+              const notes = Array.isArray(res?.notes) && res.notes.length ? ` ${res.notes.join(" ")}` : "";
+              s.testResult = { ok: Boolean(res?.ok), message: `${res?.message || (res?.ok ? "The token works." : "The token check failed.")}${notes}` };
+              adoptProfile(res?.profile);
+            } catch (err) {
+              s.testResult = { ok: false, message: err.message };
+            }
+          }
+          renderAccount();
+        }),
+      );
+      const refresh = h("button", { class: "btn ghost", type: "button", disabled: !m.id || !m.graph?.token?.configured }, "Refresh now");
+      refresh.addEventListener("click", () =>
+        withBusy(refresh, async () => {
+          try {
+            const res = await api.post(`api/admin/profiles/${encodeURIComponent(m.id)}/graph/refresh`);
+            s.testResult = { ok: Boolean(res?.ok), message: res?.message || "" };
+            adoptProfile(res?.profile);
+          } catch (err) {
+            s.testResult = { ok: false, message: err.message };
+          }
+          renderAccount();
+        }),
+      );
+      return [verify, refresh];
+    }
     function renderAccount() {
       const a = m.account;
       let status;
-      if (!m.id) status = h("span", { class: "muted small" }, "Save the profile to test the session.");
+      if (!m.id) status = h("span", { class: "muted small" }, graph ? "Save the profile to verify the token." : "Save the profile to test the session.");
       else if (!a) status = h("span", { class: "muted small" }, "Not checked yet.");
       else if (a.error) status = h("span", { class: "result-line error" }, icon("alert"), `Last check failed${a.checked_at ? ` ${relTime(a.checked_at)}` : ""}: ${a.error}`);
       else {
@@ -510,28 +723,34 @@ export function createProfiles(app, route) {
       );
       clear(
         accountBox,
-        h("div", { class: "label-row" }, h("span", { class: "field-label" }, "Account status")),
+        h("div", { class: "label-row" }, h("span", { class: "field-label" }, graph ? "Account and token status" : "Account status")),
         status,
+        graph ? tokenStatus(m) : null,
         h(
           "div",
           { class: "title-row" },
-          testBtn,
+          graph ? graphButtons() : testBtn,
           s.testResult
             ? h("span", { class: `result-line ${s.testResult.ok ? "ok" : "error"}`, role: "status" }, icon(s.testResult.ok ? "check" : "alert"), s.testResult.message)
-            : h("span", { class: "muted small" }, m.id ? "Logs in with the saved session and checks the username. Nothing is posted." : ""),
+            : h("span", { class: "muted small" }, !m.id ? "" : graph
+              ? "Checks which account the saved token works for and when it expires. Nothing is posted."
+              : "Logs in with the saved session and checks the username. Nothing is posted."),
         ),
       );
     }
     renderAccount();
 
-    return [userField, sessionField, deviceField, dryRun, accountBox];
+    if (graph) return [backendBody(m), userField, ...graphFields(m), dryRun, accountBox];
+    return [backendBody(m), userField, sessionField, deviceField, dryRun, accountBox];
   }
 
   // ------------------------------------------------------------------ policies
   function policiesBody(m) {
+    const available = new Set(backendCaps(meta, m)?.actions || actionTypes(meta));
     const rows = actionTypes(meta).map((type) => {
       const p = m.policies[type] || (m.policies[type] = { mode: "review", daily_cap: "" });
       const [label, desc] = ACTION_TEXT[type] || [type.replace(/_/g, " "), ""];
+      const unavailable = !available.has(type);
       const modeId = nextId("mode");
       const select = h("select", { class: "select sm", id: modeId, "aria-label": `${label}: mode` }, MODES.map(([value, text]) => h("option", { value }, text)));
       select.value = p.mode;
@@ -550,8 +769,9 @@ export function createProfiles(app, route) {
         clear(usageCell, h("span", {}, capN != null ? `${used} / ${capN}` : String(used)), capN ? bar : null);
       };
       const sync = () => {
-        cap.disabled = p.mode === "off";
-        select.className = `select sm mode-${p.mode}`;
+        cap.disabled = p.mode === "off" || unavailable;
+        select.disabled = unavailable;
+        select.className = `select sm mode-${unavailable ? "off" : p.mode}`;
       };
       select.addEventListener("change", () => { p.mode = select.value; sync(); markDirty(); });
       cap.addEventListener("input", () => {
@@ -567,7 +787,8 @@ export function createProfiles(app, route) {
       return h(
         "tr",
         {},
-        h("td", {}, h("label", { for: modeId, class: "name" }, label), desc ? h("div", { class: "muted small" }, desc) : null),
+        h("td", {}, h("label", { for: modeId, class: "name" }, label), desc ? h("div", { class: "muted small" }, desc) : null,
+          unavailable ? h("div", { class: "muted small" }, "Not available with the official Instagram API: refused at submit.") : null),
         h("td", {}, select),
         h("td", {}, cap),
         usageCell,
@@ -882,6 +1103,14 @@ export function createProfiles(app, route) {
         required_disclosure: m.required_disclosure.trim(),
         notify_mode: m.notify_mode,
         auto_captions: m.auto_captions,
+        backend: m.backend,
+        ai_label: m.ai_label,
+        graph: {
+          flavor: m.graph_flavor,
+          token: secretPayload(m.graph_token),
+          app_id: m.graph_app_id,
+          app_secret: secretPayload(m.graph_app_secret),
+        },
       },
     };
   }
@@ -906,7 +1135,7 @@ export function createProfiles(app, route) {
         if (index >= 0) s.profiles[index] = saved;
         else s.profiles = [...s.profiles, saved].sort((a, b) => a.name.localeCompare(b.name));
         s.dirty = false;
-        toast(m.id ? "Profile saved." : "Profile created. Test the session, then enable an agent on it in Agents.");
+        toast(m.id ? "Profile saved." : m.backend === "graph" ? "Profile created. Verify the token, then enable an agent on it in Agents." : "Profile created. Test the session, then enable an agent on it in Agents.");
         if (!m.id) {
           app.navigate(`#/profiles/${encodeURIComponent(saved.id)}`, { replace: true });
         } else {
