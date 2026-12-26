@@ -9,9 +9,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .actions import mark_write
+from .backends import available_changes, backend_label
 from .context import AppContext
 from .errors import ApiError
-from .instagram import api
 from .instagram.client import InstagramError
 from .models import ChangeStatus, PostChange, PostEvent, PostRequest, PostStatus, Profile, Visibility
 from .posts import check_caption
@@ -62,6 +62,10 @@ def _profile(db: Session, post: PostRequest) -> Profile:
 def _check(post: PostRequest, profile: Profile, type_: str, text: str | None) -> str | None:
     if type_ not in CHANGE_TYPES:
         raise ApiError(422, f"Unknown change type {type_!r}.", code="invalid_field", field="type")
+    if type_ not in available_changes(profile):
+        allowed = ", ".join(available_changes(profile)) or "none"
+        raise ApiError(409, f"{type_} is not available with the {backend_label(profile)} that profile "
+                            f"{profile.name!r} uses. Available changes: {allowed}.", code="unsupported_by_backend")
     visibility = post.visibility or Visibility.LIVE
     if type_ == "archive" and visibility != Visibility.LIVE:
         raise ApiError(409, "Only a live post can be archived.", code="invalid_state")
@@ -262,6 +266,11 @@ def queue_archive_of_replaced(db: Session, new_post: PostRequest) -> PostChange 
     profile = db.get(Profile, old.profile_id) if old.profile_id else None
     if profile is None:
         return None
+    if "archive" not in available_changes(profile):
+        _log(db, _event(old.id, "replacement_published", "system",
+                        f"Replaced by post {new_post.id}. The {backend_label(profile)} cannot archive posts: hide or "
+                        "delete this one from the Instagram app if it should no longer be visible."))
+        return None
     change = _new_change(old, profile, "archive", None, f"Replaced by post {new_post.id}.", "system", "system",
                          ChangeStatus.APPROVED)
     db.add(change)
@@ -282,18 +291,14 @@ def _run(client, post: PostRequest, change: PostChange) -> dict[str, Any]:
     if not media_id:
         raise InstagramError("This post has no Instagram media id.")
     if change.type == "edit_caption":
-        api.edit_caption(client, media_id, change.text or "")
+        client.edit_caption(media_id, change.text or "")
         return {"caption": change.text}
     if change.type in ("archive", "unarchive"):
-        return api.archive(client, media_id, change.type == "archive")
+        return client.archive(media_id, change.type == "archive")
     if change.type == "delete":
-        return api.delete_media(client, media_id, _MEDIA_TYPE.get(post.kind, 1))
+        return client.delete_media(media_id, _MEDIA_TYPE.get(post.kind, 1))
     if change.type == "pin_comment":
-        created = api.comment(client, media_id, change.text or "")
-        if not created.get("pk"):
-            raise InstagramError("Instagram did not return the new comment; it was not pinned.")
-        api.pin_comment(client, media_id, created["pk"])
-        return {"comment_id": created["pk"], "pinned": True}
+        return client.errata_comment(media_id, change.text or "")
     raise InstagramError(f"Unknown change type {change.type}")
 
 

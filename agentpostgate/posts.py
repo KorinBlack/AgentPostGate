@@ -16,9 +16,10 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from .backends import PublishRequest, has_credentials
 from .context import AppContext
 from .errors import ApiError
-from .instagram import compact, publish
+from .instagram import publish
 from .media import IMAGE_TYPES, VIDEO_TYPES, MediaInfo, extract_cover, probe_image, probe_video
 from .models import PostAsset, PostEvent, PostRequest, PostStatus, Profile
 from .schemas import PostSubmit
@@ -264,7 +265,7 @@ def _profile_ready(db: Session, post: PostRequest) -> Profile:
         raise ApiError(409, "The profile of this post no longer exists.", code="profile_missing")
     if not profile.enabled:
         raise ApiError(409, f"Profile {profile.name!r} is disabled.", code="profile_disabled")
-    if not profile.ig_session and not profile.dry_run:
+    if not has_credentials(profile) and not profile.dry_run:
         raise ApiError(409, f"Profile {profile.name!r} has no Instagram session yet.", code="profile_not_ready")
     return profile
 
@@ -443,25 +444,21 @@ def publish_post(ctx: AppContext, db: Session, post_id: str) -> PostRequest:
 
 
 def _upload(ctx: AppContext, profile: Profile, post: PostRequest) -> dict[str, Any]:
-    media_paths = [asset_path(ctx, post.id, a) for a in post.media_assets]
-    with ctx.ig.use(profile) as client:
-        if post.kind == "reel":
-            cover = post.cover_asset
-            video = publish.probe_video(media_paths[0])
-            image = publish.load_image(asset_path(ctx, post.id, cover))
-            captions = profile.auto_captions if post.auto_captions is None else post.auto_captions
-            raw = publish.publish_reel(client, video, image, post.caption, share_to_feed=post.share_to_feed,
-                                       alt=(post.alt_texts or [None])[0], auto_captions=bool(captions))
-        elif post.kind == "photo":
-            alts = post.alt_texts or [None]
-            raw = publish.publish_photo(client, publish.load_image(media_paths[0]), post.caption, alts[0])
-        else:
-            images = [publish.load_image(p) for p in media_paths]
-            raw = publish.publish_carousel(client, images, post.caption, post.alt_texts or None)
-    m = compact.media(raw)
-    if not m.get("id"):
-        raise publish.InstagramError("Instagram answered without a media id: check the profile in the app.")
-    return {"media_id": m.get("id"), "code": m.get("code"), "url": m.get("url")}
+    cover = post.cover_asset
+    captions = profile.auto_captions if post.auto_captions is None else post.auto_captions
+    request = PublishRequest(
+        post_id=post.id, profile_id=profile.id, kind=post.kind, caption=post.caption,
+        media_paths=[asset_path(ctx, post.id, a) for a in post.media_assets],
+        cover_path=asset_path(ctx, post.id, cover) if cover is not None else None,
+        cover_generated=bool(cover.generated) if cover is not None else False,
+        alt_texts=list(post.alt_texts or []), share_to_feed=post.share_to_feed, auto_captions=bool(captions),
+        ai_label=bool(getattr(profile, "ai_label", True)),
+    )
+    with ctx.ig.use(profile) as backend:
+        result = backend.publish(request)
+    if request.notes:
+        result = result | {"notes": list(request.notes)}
+    return result
 
 
 # =========================================================================== queries

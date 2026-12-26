@@ -11,9 +11,9 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from .backends import available_actions, backend_label, has_credentials
 from .context import AppContext
 from .errors import ApiError
-from .instagram import api
 from .instagram.client import InstagramError
 from .models import ActionEvent, ActionRequest, ActionStatus, Profile
 from .schemas import ActionSubmit
@@ -48,32 +48,36 @@ def _context(ctx: AppContext, profile: Profile, data: ActionSubmit) -> tuple[dic
     target = {k: v for k, v in {"media_id": data.media_id, "user_id": data.user_id, "thread_id": data.thread_id,
                                 "comment_id": data.comment_id}.items() if v}
     context = None
-    if profile.dry_run and not profile.ig_session:
+    if profile.dry_run and not has_credentials(profile):
         return target, None
     try:
         with ctx.ig.use(profile) as client:
             if data.media_id and data.type in ("comment", "reply", "delete_comment"):
-                info = api.media_info(client, data.media_id)
+                info = client.media_info(data.media_id)
                 target["media_code"] = info.get("code")
-                target["media_owner_pk"] = info.get("author_pk")
+                target["media_owner_pk"] = info.get("author_pk") or info.get("_owner_pk") or None
                 target["username"] = info.get("author")
                 if data.type == "comment":
                     context = {"kind": "media", "author": info.get("author"), "text": info.get("caption") or ""}
             if data.comment_id and data.type in ("reply", "delete_comment"):
-                found = api.media_comments(client, data.media_id)
+                found = client.media_comments(data.media_id)
                 match = next((c for c in found.get("comments") or [] if c.get("pk") == str(data.comment_id)), None)
                 context = ({"kind": "comment", "author": match.get("author"), "text": match.get("text") or ""}
                            if match else {"kind": "comment", "author": None, "text": "(comment not found on the "
                                                                                     "first page)"})
             if data.user_id and data.type in ("follow", "unfollow"):
-                user = api.user_info(client, data.user_id)
+                user = client.user_info(data.user_id)
                 target["username"] = user.get("username")
             if data.thread_id and data.type == "dm":
-                thread = api.direct_thread(client, data.thread_id)
+                thread = client.direct_thread(data.thread_id)
                 target["username"] = ", ".join(thread.get("users") or [])
                 last = next((m for m in thread.get("messages") or [] if m.get("from") != "me" and m.get("text")),
                             None)
                 context = {"kind": "thread", "author": target["username"], "text": (last or {}).get("text") or ""}
+                if thread.get("reply_window_open") is False:
+                    raise ApiError(409, "The official Instagram API only allows replies within 24 hours of the "
+                                        "person's last message: this conversation's window is closed.",
+                                   code="messaging_window_closed")
     except InstagramError as exc:
         context = {"kind": "error", "author": None, "text": f"The gate could not read the target: {exc}"}
     return target, context
@@ -81,6 +85,10 @@ def _context(ctx: AppContext, profile: Profile, data: ActionSubmit) -> tuple[dic
 
 def create_action(ctx: AppContext, db: Session, profile: Profile, api_key_id: int | None,
                   data: ActionSubmit, *, agent=None) -> ActionRequest:
+    if data.type not in available_actions(profile):
+        raise ApiError(409, f"{data.type} is not available with the {backend_label(profile)} that profile "
+                            f"{profile.name!r} uses. Available: {', '.join(available_actions(profile))}.",
+                       code="unsupported_by_backend")
     missing = [f for f in REQUIRED[data.type] if not getattr(data, f)]
     if missing:
         raise ApiError(422, f"{data.type} needs: {', '.join(missing)}.", code="invalid_field", field=missing[0])
@@ -204,22 +212,23 @@ def next_action(db: Session, profile_id: int) -> ActionRequest | None:
 
 
 def _run(client, action: ActionRequest) -> dict[str, Any]:
+    """Execute an approved action with the profile's backend."""
     t = action.target or {}
     if action.type in ("like", "unlike"):
-        return api.like(client, t["media_id"], action.type == "like")
+        return client.like(t["media_id"], action.type == "like")
     if action.type in ("follow", "unfollow"):
-        return api.follow(client, t["user_id"], action.type == "follow")
+        return client.follow(t["user_id"], action.type == "follow")
     if action.type == "comment":
-        return api.comment(client, t["media_id"], action.text or "")
+        return client.comment(t["media_id"], action.text or "")
     if action.type == "reply":
-        return api.comment(client, t["media_id"], action.text or "", reply_to=t["comment_id"])
+        return client.comment(t["media_id"], action.text or "", reply_to=t["comment_id"])
     if action.type == "dm":
-        return api.send_direct_text(client, t["thread_id"], action.text or "")
+        return client.send_direct_text(t["thread_id"], action.text or "")
     if action.type == "delete_comment":
-        info = api.media_info(client, t["media_id"])
-        if info.get("author_pk") != client.user_id:
+        info = client.media_info(t["media_id"])
+        if (info.get("author_pk") or info.get("_owner_pk")) != client.user_id:
             raise InstagramError("This post is not the profile's own: comment not deleted.")
-        return api.delete_comment(client, t["media_id"], t["comment_id"])
+        return client.delete_comment(t["media_id"], t["comment_id"])
     raise InstagramError(f"Unknown action type {action.type}")
 
 

@@ -1,4 +1,8 @@
-"""One Instagram client per profile, created on first use and reused; calls for an account are serialized."""
+"""One Instagram backend per profile, created on first use and reused; calls for an account are serialized.
+
+``use(profile)`` yields the profile's backend: :class:`~agentpostgate.backends.app.AppBackend` (private app
+API, session cookie) or, for profiles set to the official API, the Graph backend.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +14,8 @@ from typing import TYPE_CHECKING, Iterator
 
 import httpx
 
+from .backends import Backend, backend_of
+from .backends.app import AppBackend
 from .instagram import api
 from .instagram.client import Client, InstagramError, SessionInvalid
 from .instagram.device import DeviceProfile, SessionError
@@ -29,7 +35,7 @@ class IgPool:
         self.ctx = ctx
         self.transport = transport
         self.sleep = sleep
-        self._clients: dict[int, tuple[str, Client]] = {}
+        self._clients: dict[int, tuple[str, Backend]] = {}
         self._locks: dict[int, threading.RLock] = {}
         self._guard = threading.Lock()
 
@@ -61,7 +67,10 @@ class IgPool:
                 p.account = account
                 db.commit()
 
-    def _create(self, profile: Profile, raw: str) -> Client:
+    def _create(self, profile: Profile, raw: str) -> Backend:
+        return AppBackend(self._create_app_client(profile, raw))
+
+    def _create_app_client(self, profile: Profile, raw: str) -> Client:
         try:
             device = DeviceProfile.from_dict(profile.device)
         except (TypeError, ValueError) as exc:
@@ -91,7 +100,7 @@ class IgPool:
         self._record_account(profile.id, account)
         return client
 
-    def _get(self, profile: Profile) -> Client:
+    def _get(self, profile: Profile) -> Backend:
         raw = self.session_of(profile)
         key = self._key(raw, profile)
         cached = self._clients.get(profile.id)
@@ -100,17 +109,17 @@ class IgPool:
         if cached:
             cached[1].close()
             self._clients.pop(profile.id, None)
-        client = self._create(profile, raw)
-        self._clients[profile.id] = (key, client)
-        return client
+        backend = self._create(profile, raw)
+        self._clients[profile.id] = (key, backend)
+        return backend
 
     @contextmanager
-    def use(self, profile: Profile) -> Iterator[Client]:
-        """The profile's client, holding the account lock for the duration of the block."""
+    def use(self, profile: Profile) -> Iterator[Backend]:
+        """The profile's backend, holding the account lock for the duration of the block."""
         with self.lock(profile.id):
-            client = self._get(profile)
+            backend = self._get(profile)
             try:
-                yield client
+                yield backend
             except SessionInvalid:
                 self.invalidate(profile.id)
                 raise
@@ -118,8 +127,8 @@ class IgPool:
     def check(self, profile: Profile) -> dict:
         """Verify the session (fresh client) and return the account."""
         self.invalidate(profile.id)
-        with self.use(profile) as client:
-            return {"username": None, "pk": client.user_id} | (self._account_of(profile.id) or {})
+        with self.use(profile) as backend:
+            return {"username": None, "pk": backend.user_id} | (self._account_of(profile.id) or {})
 
     def _account_of(self, profile_id: int) -> dict | None:
         with self.ctx.session() as db:

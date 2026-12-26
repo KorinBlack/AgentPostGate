@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .. import actions, post_changes, posts, reads
+from ..backends import Unsupported
 from ..context import AppContext
 from ..errors import ApiError
 from ..igpool import WrongAccount
@@ -30,6 +31,8 @@ def instagram_errors(fn: Callable[[], Any]) -> Any:
         return fn()
     except WrongAccount as exc:
         raise ApiError(409, str(exc), code="wrong_account") from exc
+    except Unsupported as exc:
+        raise ApiError(409, str(exc), code="unsupported_by_backend", backend=exc.backend or None) from exc
     except SessionInvalid as exc:
         raise ApiError(503, f"Instagram session problem: {exc} An operator must fix it.",
                        code="instagram_session") from exc
