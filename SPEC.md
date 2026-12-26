@@ -4,10 +4,10 @@ A human review gate for Instagram accounts run by AI agents. Sibling of AgentMai
 (FastAPI, SQLAlchemy/SQLite, no-build ES-module dashboard, strict CSP), same operator auth, API keys,
 encrypted secrets, notification channels and Proxmox/Docker deployment.
 
-The agent never holds the Instagram session. It talks to the gate with an API key:
+The agent never holds the Instagram session or token. It talks to the gate with an API key:
 
 ```
-agent (MCP) ──posts / actions / reads──▶ AgentPostGate ──(private app API)──▶ Instagram
+agent (MCP) ──posts / actions / reads──▶ AgentPostGate ──(app API or official API)──▶ Instagram
                                            │   ▲
              inbound filter (prompt injection) │   │ operator reviews, edits, schedules
                                            ▼   │
@@ -16,7 +16,8 @@ agent (MCP) ──posts / actions / reads──▶ AgentPostGate ──(private 
 
 ## 1. Concepts
 
-- **Profile**: one Instagram account. Holds the Instagram session (encrypted), the expected
+- **Profile**: one Instagram account. Holds the Instagram session (encrypted) or, on the official API
+  backend, an access token (see §11), the expected
   username (the gate refuses to work if the session belongs to another account), an optional phone/app
   profile (device JSON; defaults in code), per-action policies and daily caps (shared by every agent that
   works on it), inbound-filter settings, the disclosure text every caption must contain (optional) and the
@@ -179,7 +180,7 @@ All timestamps are ISO 8601 UTC with `Z`. The dashboard shows them in the browse
 ## 6. Notifications
 
 Events: `post.created`, `post.published`, `post.failed`, `post.changes_requested`, `post.rejected`, `post.cancelled`,
-`action.created` (review needed), `action.failed`, `quarantine.held`.
+`action.created` (review needed), `action.failed`, `quarantine.held`. Official API and staging events: §11.
 
 ## 7. Worker
 
@@ -307,3 +308,122 @@ The profile keys endpoints (`/profiles/{id}/keys`) are removed. `Profile` drops 
 profile_channels: [{id, name, events}], uncovered_events: [str]}`. `ProfileIn` gains `notify_mode`
 (`add` | `replace`). Settings → Notifications: a channel's profile filter reads as "Global (all
 profiles)" when empty, else "Only for: …".
+
+## 11. Instagram backends: app API and official API
+
+Each profile talks to Instagram through one **backend**: `app` (the private Android app API with a
+session, everything above) or `graph` (Meta's official Instagram Platform API with an access token).
+`Profile.backend` is chosen per profile in the dashboard; `APG_IG_BACKEND` (`app` | `graph`, default `app`)
+is the backend of new profiles that do not specify one. Existing profiles keep theirs. A switch applies to
+everything that runs afterwards, items already queued included. The worker, the policies, the caps and the
+inbound filter are the same for both.
+
+**Graph flavours** (`Profile.graph_flavor`, per profile): `instagram` = Instagram Login
+(`https://graph.instagram.com/<ver>`), `facebook` = Facebook Login for Business
+(`https://graph.facebook.com/<ver>`, the account linked to a Page). `<ver>` is `APG_GRAPH_API_VERSION`
+(default `v27.0`), defined in one place.
+
+**Capabilities.** Unsupported operations raise `Unsupported` → HTTP `409 code=unsupported_by_backend`
+(with `backend`). Agent submissions of unsupported action or change types are refused at submit, never
+queued.
+
+| | `app` | `graph` (`instagram`) | `graph` (`facebook`) |
+| --- | --- | --- | --- |
+| Action types | all 8 | `comment`, `reply`, `dm`, `delete_comment` | same |
+| Change types | all 5 | `pin_comment` (posted as a plain, unpinned comment: `result.pinned = false`) | `pin_comment`, `delete` |
+| Reads | all | `me`, `user`/`user_feed`/`user_reels` for the own account only, `media`, `media_comments`, `inbox`, `thread` | same |
+
+- `dm` replies only inside the 24-hour messaging window (last message from the other person less than
+  24 h ago): otherwise `409 code=messaging_window_closed` at submit. `thread_id` is the conversation id
+  (up to 256 characters).
+- A replacement (`supersedes` a published post) on `graph` queues no `archive`: the old post gets a
+  `replacement_published` event saying it cannot be archived.
+- Publishing: one container per media (`POST /<IG_ID>/media`), carousel children with
+  `is_carousel_item=true` and a `CAROUSEL` parent with `children`, reels `media_type=REELS` with
+  `share_to_feed` and `cover_url` (or `thumb_offset=0` when the cover was generated), then
+  `POST /<IG_ID>/media_publish creation_id=`. Other image formats are converted to JPEG (quality 95). `alt_text` (≤ 1000
+  characters) goes on photos and carousel children only; reels get none (a `note` event says so) and no
+  auto-captions (`auto_captions_effective` is `false`, the review shows a warning). `is_ai_generated=true`
+  goes on the top-level container only when `Profile.ai_label` is true (default). Containers are polled
+  (`fields=status_code,status`) every `APG_GRAPH_POLL_INTERVAL` s (15, ≥ 1) for at most
+  `APG_GRAPH_POLL_TIMEOUT` s (600, 10–600): `ERROR` / `EXPIRED` / timeout fail the post. Before anything is
+  staged, `GET /<IG_ID>/content_publishing_limit` must show fewer than 100 posts in 24 h. After publishing,
+  `GET /<MEDIA_ID>?fields=id,permalink,media_type,media_product_type,timestamp` gives `instagram =
+  {media_id, code, url, permalink}`.
+- Facebook flavour reels: `upload_type=resumable`, then the video bytes to
+  `https://rupload.facebook.com/ig-api-upload/<ver>/<container>` (`Authorization: OAuth <token>`,
+  `offset: 0`, `file_size`); photos and covers still use staging.
+- Errors: `{"error": {message, type, code, error_subcode, fbtrace_id}}`. Code 190 → token invalid
+  (`instagram_session` 503 to agents; `graph_state.invalid` set; `profile.token_invalid` notified once);
+  codes 4, 17, 32, 613 and HTTP 429 → `instagram_rate_limited` 429; anything else → Meta's message with
+  code, subcode and fbtrace_id. Writes are never retried automatically.
+- Dry-run profiles never call Meta or Google.
+
+**Profile fields** (all additive): `backend` (`app` | `graph`), `graph_flavor`, `graph_token` (encrypted),
+`graph_token_expires_at`, `graph_user_id` (IG professional account id), `graph_app_id`,
+`graph_app_secret` (encrypted, Facebook flavour), `graph_state` (JSON: `refreshed_at`, `expires_estimated`,
+`never_expires`, `verified_at`, `last_attempt_at`, `last_error`, `invalid`), `ai_label` (default true).
+
+`Profile` (operator view) adds `backend`, `backend_label`, `ai_label`, `available_action_types`,
+`available_change_types` and `graph: {flavor, token: {configured, last4}, token_expires_at,
+token_expires_estimated, token_refreshed_at, token_refresh_error, token_refresh_attempt_at, token_invalid,
+token_never_expires, token_verified_at, user_id, app_id, app_secret: {configured, last4}, stager_ready}`.
+`last4` is given only for secrets of at least 12 characters; secrets themselves are never returned.
+`ProfileIn` adds `backend` (null keeps the stored one; new profiles default to `APG_IG_BACKEND`),
+`ai_label` and `graph: {flavor, token, app_id, app_secret}` where `token` and `app_secret` are write-only
+(`""` keeps, `null` clears). A new token resets `graph_user_id` and the account check and sets an estimated
+expiry of 60 days. Changing the backend clears `account`.
+
+Agent API: `GET /profile` adds `backend`, `backend_label`, `available_action_types`,
+`available_change_types`, `available_reads`, `auto_captions` (false on `graph`) and `ai_label` (`graph`
+only, else null); `GET /profiles` items add `backend`.
+
+**Tokens.** `POST /api/admin/profiles/{id}/graph/verify` → `{ok, message, code?, notes, account?, profile}`:
+identifies the account (`GET /me` with Instagram Login; `/me/accounts` → `instagram_business_account` with
+Facebook Login, matched on the expected username), refuses a token of another account (`code:
+wrong_account`, nothing stored), stores `graph_user_id`, `account` and the expiry. With Facebook Login and app
+credentials it first exchanges the token (`/oauth/access_token?grant_type=fb_exchange_token`) and reads the
+real expiry with `debug_token` (`expires_at = 0` → `never_expires`). `POST /api/admin/profiles/{id}/graph/refresh`
+refreshes at once. The worker refreshes, at every tick, tokens last refreshed ≥ 30 days ago or expiring
+within 10 days (Instagram Login: `GET graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token`;
+Facebook Login: `fb_exchange_token`, needs app id and secret); a failure records `last_error`, is retried
+after 12 h and emits `profile.token_refresh_failed`.
+
+**Media staging.** `MediaStager` interface (`stage(bytes, content_type, name) → handle with public url`,
+`unstage(handle)`); one implementation, `GoogleDriveStager`: OAuth 2.0 installed-app flow with PKCE
+(client type *Desktop app*, redirect `http://localhost:1`, scope `drive.file`, `access_type=offline`,
+`prompt=consent`), plain httpx calls (no Google client library). Files go into the folder
+`agentpostgate-staging` (created once, id remembered), are shared `anyone`/`reader` only for the publish,
+and lose the permission and the file in a `finally`. The public URL comes from a template (default
+`https://drive.usercontent.google.com/download?id={id}&export=download&confirm=t`, must start with
+`https://` and contain `{id}`). Uploads above 5 MB are resumable. Every staged file is first recorded in
+`staged_media` (`id, provider, handle, url, profile_id, post_id, created_at, attempts, last_error`); a sweep
+deletes rows (and files) older than `APG_STAGING_TTL_MIN` minutes (30) at every worker tick, and all of them
+at startup. A failed unstage never fails the publication: the row stays for the sweep. When a refresh of the
+Google token answers `invalid_grant`, the stager is marked `needs_reauth` (not ready), publications that need
+staging fail with a message asking to authorize again, and `staging.reauth_required` is emitted once per
+occurrence; a new authorization clears it. Stager settings live in the settings table (secrets encrypted).
+
+Operator API (additions):
+
+| Method and path | Description |
+| --- | --- |
+| `POST /profiles/{id}/graph/verify` · `POST /profiles/{id}/graph/refresh` | See *Tokens*. |
+| `GET /staging` | `{provider, configured, authorized, needs_reauth, ready, client_id, client_secret: {configured, last4}, url_template, url_template_default, authorized_at, authorization_pending, last_error, last_test: {ok, at, message}, folder_id, staged_files, ttl_min, scope, redirect_uri}` |
+| `PUT /staging` | `{client_id?, client_secret? ("" keeps, null clears), url_template? ("" = default)}`. A new client id drops the authorization. |
+| `POST /staging/authorize` | `{url}`: Google's consent URL (PKCE verifier and state kept server-side). |
+| `POST /staging/authorize/complete` | `{code}`: the redirected address (state checked) or the bare code. Returns `GET /staging`. |
+| `POST /staging/disconnect` | Forgets the authorization. |
+| `POST /staging/test` | Stages a tiny JPEG, fetches its public URL from the server, checks HTTP 200 + `image/jpeg` + same bytes, unstages: `{ok, message, checks: {status, content_type, same_bytes}, unstaged, staging}`. |
+
+`GET /summary` adds `alerts: {staging_reauth: bool, profile_tokens: <graph profiles with a refused token or a
+failed refresh>}`. `GET /meta` adds `backend_default`, `backends` (capabilities and label per `app`,
+`graph:instagram`, `graph:facebook`), `backend_names` and `graph_api_version`.
+
+Notification events (additions): `profile.token_invalid`, `profile.token_refresh_failed` (link
+`/#/profiles/<id>`), `staging.reauth_required` (link `/#/settings/staging`).
+
+**Database migration.** At startup, after `create_all`, the gate adds every column of the models that is
+missing from an existing table (`ALTER TABLE ... ADD COLUMN`, with the column's server default or a literal
+default for `NOT NULL` columns). It is idempotent, additive only, and runs before anything else touches the
+database.

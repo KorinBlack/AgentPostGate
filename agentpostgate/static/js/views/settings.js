@@ -641,8 +641,7 @@ function stagingView() {
           "div",
           { class: "page-inner" },
           h("div", { class: "page-head" }, h("h1", {}, "Media staging"), h("p", { class: "subline" }, subline)),
-          h("p", { class: "muted" }, "The official Instagram API does not accept uploads: Meta downloads every photo and video from a public URL. The gate puts each file in a private Google Drive folder, shares it by link only while Meta fetches it, then deletes it. Profiles on the Instagram app API do not use this."),
-          section("Status", null, [
+          section("Status", "The official Instagram API takes no uploads: Meta downloads every photo and video from a public URL. The gate puts each file in a private Google Drive folder, shares it by link only while Meta fetches it, then deletes it. Profiles on the Instagram app API do not use this.", [
             statusLine(st),
             st.last_error && !st.ready ? h("span", { class: "muted small" }, `Last error: ${st.last_error}`) : null,
             h("span", { class: "muted small" }, `${plural(st.staged_files || 0, "file")} staged right now. Leftovers older than ${st.ttl_min} minutes are removed automatically.`),

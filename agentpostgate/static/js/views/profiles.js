@@ -529,9 +529,11 @@ export function createProfiles(app, route) {
     let expiry;
     if (g.token_never_expires) expiry = "The token does not expire.";
     else if (g.token_expires_at) {
-      expiry = `${g.token_expires_estimated ? "Expires about" : "Expires"} ${relTime(g.token_expires_at)} (${fullTime(g.token_expires_at)})${g.token_expires_estimated ? ", estimated: Meta does not report it" : ""}.`;
+      const days = Math.round((Date.parse(g.token_expires_at) - Date.now()) / 86400000);
+      const when = days > 1 ? `in ${days} days` : days >= 0 ? "within a day" : "already";
+      expiry = `${g.token_expires_estimated ? "Expires about" : "Expires"} ${fullTime(g.token_expires_at)} (${when})${g.token_expires_estimated ? ": an estimate, Meta does not report it" : ""}.`;
     } else expiry = "Expiry unknown.";
-    if (g.token_refreshed_at) expiry += ` Refreshed ${relTime(g.token_refreshed_at)}; the gate refreshes it after 30 days or 10 days before it expires.`;
+    if (g.token_refreshed_at) expiry += ` Last refreshed ${fullTime(g.token_refreshed_at)}. The gate refreshes it after 30 days, or 10 days before it expires.`;
     lines.push(h("span", { class: "muted small" }, expiry));
     if (g.user_id) lines.push(h("span", { class: "muted small" }, `Instagram account id ${g.user_id}.`));
     if (g.stager_ready === false) {
@@ -539,8 +541,13 @@ export function createProfiles(app, route) {
         "span",
         { class: "result-line error" },
         icon("alert"),
-        m.graph_flavor === "facebook" ? "Media staging is not ready: photos and carousels cannot be published (reels can). " : "Media staging is not ready: nothing can be published. ",
-        h("a", { href: "#/settings/staging" }, "Set it up in Settings › Media staging"),
+        h(
+          "span",
+          {},
+          m.graph_flavor === "facebook" ? "Media staging is not ready: photos and carousels cannot be published (reels can). " : "Media staging is not ready: nothing can be published. ",
+          h("a", { href: "#/settings/staging" }, "Set it up in Settings › Media staging"),
+          ".",
+        ),
       ));
     }
     return h("div", { class: "section" }, lines);

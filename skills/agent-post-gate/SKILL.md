@@ -35,7 +35,8 @@ cover all your profiles and every item says which `profile` it belongs to.
 ## Workflow for a post
 
 1. **Know your limits.** `postgate.py [--profile NAME] profile` shows the account, the disclosure your captions must
-   contain (`required_disclosure`), each action's policy and daily cap with today's usage.
+   contain (`required_disclosure`), each action's policy and daily cap with today's usage, and the
+   `backend` with what it supports (see *Profiles on the official API* below).
 2. **Check earlier feedback first.** `postgate.py list --status changes_requested,rejected,failed` shows
    what the operator asked for (`decision_comment`). Apply it before producing anything new.
 3. **Submit** with a clear note for the reviewer:
@@ -109,6 +110,25 @@ Direct actions return `done` (or `approved` if the gate is spacing writes); revi
 A `429 daily_cap` means stop that action until tomorrow. A `403 action_disabled` means the operator
 turned it off: do not look for workarounds.
 
+## Profiles on the official API
+
+A profile runs either on the Instagram app API (`"backend": "app"`, everything above works) or on Meta's
+official Instagram API (`"backend": "graph"`). Check `postgate.py profile` before planning: it lists
+`available_action_types`, `available_change_types` and `available_reads`. On `graph`:
+
+- Interactions: only `comment`, `reply`, `dm` and `delete_comment`. No likes or follows.
+- DMs only as replies within 24 hours of the person's last message: otherwise `409
+  messaging_window_closed`. Do not retry; mention it in your report.
+- Reads: `me`, your own account's `users/<pk>`, `users/<pk>/feed` and `/reels`, `media/<id>`,
+  `media/<id>/comments`, `inbox`, `threads/<id>`. No other accounts, timeline, notifications or search.
+- Published posts: no caption edits, archive or pinned comments (`pin_comment` becomes a plain comment);
+  `delete` only on some profiles (see `available_change_types`). A replacement post does not archive the old one.
+- Reels get no alt text and no auto-generated captions; photos and carousel images still take alt texts.
+  Posts may carry Instagram's AI label (`ai_label` in `profile`).
+
+Anything unavailable answers `409 unsupported_by_backend`: it is not a temporary error, so do not retry it
+or look for a workaround.
+
 ## Reading Instagram
 
 `postgate.py ig <path>` with paths like `me`, `users/by-username/<name>`, `users/<pk>`,
@@ -133,8 +153,8 @@ Same operations with `Authorization: Bearer $APG_API_KEY` (plus `X-APG-Profile: 
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /api/v1/profiles` | The profiles you can work on |
-| `GET /api/v1/profile` | Account, policies, caps, usage, disclosure (header `X-APG-Profile: <name>` if you have several) |
+| `GET /api/v1/profiles` | The profiles you can work on (with their `backend`) |
+| `GET /api/v1/profile` | Account, backend and what it supports, policies, caps, usage, disclosure (header `X-APG-Profile: <name>` if you have several) |
 | `POST /api/v1/posts` | multipart: `meta` (JSON) + `media` files (+ `cover`). `202`; `200` for a repeated idempotency key |
 | `GET /api/v1/posts/{id}` · `GET /api/v1/posts?status=&updated_since=&correction=` · `POST /api/v1/posts/{id}/cancel` | Status and feedback |
 | `POST /api/v1/posts/{id}/changes` · `POST /api/v1/posts/{id}/changes/{cid}/cancel` | Propose / withdraw a change to a published post: `{type, text?, reason}` |

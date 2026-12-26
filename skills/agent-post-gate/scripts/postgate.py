@@ -8,6 +8,10 @@ Configuration comes from the environment:
 
 Every command prints JSON on stdout. Errors go to stderr with a non-zero exit code.
 
+A profile runs on the Instagram app API ("backend": "app") or on the official Instagram API ("backend":
+"graph"). `profile` lists what the backend supports (available_action_types, available_change_types,
+available_reads); anything else answers 409 unsupported_by_backend, which is not temporary: do not retry it.
+
 Examples:
   postgate.py profile
   postgate.py submit reel --media Reel.mp4 --cover cover.jpg --caption-file caption.txt \\
@@ -235,7 +239,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", help="Profile to act on (X-APG-Profile); default $APG_PROFILE or your only one")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("profile", help="The profile: account, policies, caps, disclosure").set_defaults(fn=cmd_profile)
+    sub.add_parser("profile", help="The profile: account, backend and what it supports, policies, caps, "
+                                   "disclosure").set_defaults(fn=cmd_profile)
     sub.add_parser("profiles", help="The profiles you can work on").set_defaults(fn=cmd_profiles)
 
     s = sub.add_parser("submit", help="Submit a reel, carousel or photo for review")
