@@ -8,6 +8,7 @@ the web UI. Environment variables only cover what is needed to boot.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -43,6 +44,20 @@ def _env_int(name: str, default: int) -> int:
         raise ValueError(f"Invalid integer value for {name}: {value!r}") from exc
 
 
+def _env_choice(name: str, choices: tuple[str, ...], default: str) -> str:
+    value = (_env(name) or default).lower()
+    if value not in choices:  # pragma: no cover - configuration error
+        raise ValueError(f"Invalid value for {name}: {value!r} (expected one of {', '.join(choices)})")
+    return value
+
+
+def _env_version(name: str, default: str) -> str:
+    value = _env(name, default)
+    if not re.fullmatch(r"v\d+\.\d+", value or ""):  # pragma: no cover - configuration error
+        raise ValueError(f"Invalid value for {name}: {value!r} (expected e.g. v27.0)")
+    return value
+
+
 @dataclass(frozen=True)
 class Config:
     data_dir: Path = field(default_factory=lambda: Path("data").resolve())
@@ -69,6 +84,15 @@ class Config:
     # Passed to uvicorn: which proxies are trusted for X-Forwarded-* headers.
     forwarded_allow_ips: str | None = None
     log_level: str = "info"
+    # Instagram backend of new profiles: "app" (private app API) or "graph" (official Instagram Platform API).
+    ig_backend: str = "app"
+    # Graph API version used for graph.instagram.com, graph.facebook.com and rupload.facebook.com.
+    graph_api_version: str = "v27.0"
+    # Polling of Graph media containers until they are FINISHED (seconds).
+    graph_poll_interval: float = 15.0
+    graph_poll_timeout: float = 600.0
+    # Staged media (public copies for the official API) older than this are deleted by the sweep (minutes).
+    staging_ttl_min: int = 30
 
     @property
     def database_path(self) -> Path:
@@ -107,4 +131,9 @@ class Config:
             direct_wait=float(_env("APG_DIRECT_WAIT", "25")),
             forwarded_allow_ips=_env("APG_FORWARDED_ALLOW_IPS"),
             log_level=_env("APG_LOG_LEVEL", "info").lower(),
+            ig_backend=_env_choice("APG_IG_BACKEND", ("app", "graph"), "app"),
+            graph_api_version=_env_version("APG_GRAPH_API_VERSION", "v27.0"),
+            graph_poll_interval=max(1.0, float(_env("APG_GRAPH_POLL_INTERVAL", "15"))),
+            graph_poll_timeout=min(600.0, max(10.0, float(_env("APG_GRAPH_POLL_TIMEOUT", "600")))),
+            staging_ttl_min=max(1, _env_int("APG_STAGING_TTL_MIN", 30)),
         )

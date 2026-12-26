@@ -92,6 +92,10 @@ class BodySizeLimitMiddleware:
 def create_app(config: Config | None = None, *, context: AppContext | None = None) -> FastAPI:
     ctx = context or AppContext(config or Config.from_env())
     ctx.init_db()
+    try:  # nothing is being published at startup: every staged file left in the database is stale
+        ctx.staging.sweep(max_age_min=0)
+    except Exception:  # noqa: BLE001 - never block startup; the worker retries
+        logging.getLogger("agentpostgate").exception("Startup staging sweep failed")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):

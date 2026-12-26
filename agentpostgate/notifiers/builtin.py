@@ -26,6 +26,9 @@ _COLORS = {
     "action.created": 0xB7791F,
     "action.failed": 0xC4242A,
     "quarantine.held": 0x8E44AD,
+    "profile.token_invalid": 0xC4242A,
+    "profile.token_refresh_failed": 0xC4242A,
+    "staging.reauth_required": 0xC4242A,
 }
 
 
@@ -43,6 +46,8 @@ def _detail_line(event: Event) -> tuple[str, str] | None:
     if event.type.endswith((".rejected", ".changes_requested")) and r.get("decision_comment"):
         return "Operator note", r["decision_comment"]
     if event.type.endswith(".failed") and r.get("error"):
+        return "Error", r["error"]
+    if r.get("kind") in ("profile", "staging") and r.get("error"):
         return "Error", r["error"]
     return None
 

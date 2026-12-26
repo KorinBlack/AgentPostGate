@@ -57,6 +57,7 @@ class Worker:
         if not self._tick_lock.acquire(blocking=False):
             return
         try:
+            self._maintenance()
             with self.ctx.session() as db:
                 due = posts.due_posts(db)
                 queued = db.scalars(select(ActionRequest.profile_id).where(
@@ -91,6 +92,19 @@ class Worker:
                 db.commit()
         finally:
             self._tick_lock.release()
+
+    def _maintenance(self) -> None:
+        """Remove leftover staged media and refresh official API tokens. Never blocks publishing."""
+        from .backends import tokens  # noqa: PLC0415 - avoid an import cycle
+
+        try:
+            self.ctx.staging.sweep()
+        except Exception:  # noqa: BLE001 - logged, retried at the next tick
+            log.exception("Staging sweep failed")
+        try:
+            tokens.refresh_due(self.ctx)
+        except Exception:  # noqa: BLE001 - logged, retried at the next tick
+            log.exception("Token refresh failed")
 
 
 __all__ = ["Worker", "PostRequest"]

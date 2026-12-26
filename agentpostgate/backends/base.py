@@ -53,6 +53,7 @@ class PublishRequest:
     kind: str  # reel | carousel | photo
     caption: str
     media_paths: list[Path]
+    content_types: list[str] = field(default_factory=list)
     cover_path: Path | None = None
     cover_generated: bool = False
     alt_texts: list[str | None] = field(default_factory=list)

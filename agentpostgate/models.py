@@ -122,6 +122,20 @@ class Profile(Base):
     # Reels: ask Instagram for auto-generated captions (posts may override it).
     auto_captions: Mapped[bool] = mapped_column(Boolean, default=True)
 
+    # Backend: "app" (private app API, ig_session) or "graph" (official Instagram Platform API).
+    backend: Mapped[str] = mapped_column(String(8), default="app", server_default="app")
+    # Official API login flavour: "instagram" (Instagram Login) or "facebook" (Facebook Login for Business).
+    graph_flavor: Mapped[str] = mapped_column(String(16), default="instagram", server_default="instagram")
+    graph_token: Mapped[str | None] = mapped_column(Text, nullable=True)  # encrypted, never returned
+    graph_token_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    graph_user_id: Mapped[str | None] = mapped_column(String(64), nullable=True)  # IG professional account id
+    graph_app_id: Mapped[str | None] = mapped_column(String(64), nullable=True)  # facebook flavour
+    graph_app_secret: Mapped[str | None] = mapped_column(Text, nullable=True)  # encrypted, facebook flavour
+    # {"refreshed_at", "expires_estimated", "last_attempt_at", "last_error", "invalid"}: token bookkeeping
+    graph_state: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # Official API: label publications as AI-generated (is_ai_generated).
+    ai_label: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
+
     # "add": events go to global + profile channels; "replace": only to profile channels.
     notify_mode: Mapped[str] = mapped_column(String(8), default="add")
 
@@ -426,3 +440,20 @@ class Setting(Base):
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     value: Mapped[Any] = mapped_column(JSON)
+
+
+class StagedMedia(Base):
+    """A file copied to a public place (Google Drive) for the official API to fetch: deleted after the publish,
+    or by the sweep when a crash left it behind."""
+
+    __tablename__ = "staged_media"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    provider: Mapped[str] = mapped_column(String(16))
+    handle: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    url: Mapped[str] = mapped_column(Text, default="")
+    profile_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    post_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

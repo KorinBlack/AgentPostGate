@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .fields import public_config
+from .backends import backend_label, backend_of, capabilities
 from .inbound import DEFAULT_SETTINGS as INBOUND_DEFAULTS
 from .models import (
     ActionRequest,
@@ -42,10 +43,24 @@ def _captions_effective(db: Session, post: PostRequest) -> bool | None:
     """Whether a reel will ask Instagram for auto captions (post override, else the profile default)."""
     if post.kind != "reel":
         return None
+    profile = db.get(Profile, post.profile_id) if post.profile_id else None
+    if profile is not None and backend_of(profile) == "graph":
+        return False  # the official API has no auto-captions option
     if post.auto_captions is not None:
         return post.auto_captions
-    profile = db.get(Profile, post.profile_id) if post.profile_id else None
     return bool(profile.auto_captions) if profile else True
+
+
+def _backend_notes(db: Session, post: PostRequest) -> list[str]:
+    """Warnings that depend on the profile's current backend (shown to the reviewer, not stored)."""
+    profile = db.get(Profile, post.profile_id) if post.profile_id else None
+    if profile is None or backend_of(profile) != "graph" or post.kind != "reel":
+        return []
+    notes = []
+    if any(post.alt_texts or []):
+        notes.append("Official Instagram API: reels take no alt text, so this one will not be sent.")
+    notes.append("Official Instagram API: no auto-captions option exists; captions are not requested.")
+    return notes
 
 
 def _agent_ref(obj) -> dict[str, Any] | None:
@@ -210,7 +225,7 @@ def post_detail(db: Session, post: PostRequest) -> dict[str, Any]:
         "supersedes": post.supersedes_id,
         "superseded_by": post.superseded_by_id,
         "assets": [_asset(post, a, admin=True) for a in post.assets],
-        "checks": {"warnings": post.warnings or []},
+        "checks": {"warnings": (post.warnings or []) + _backend_notes(db, post)},
         "events": _events(post.events),
     }
 
@@ -299,7 +314,40 @@ def _inbound_public(profile: Profile) -> dict[str, Any]:
     return settings | {"classifier_key_set": bool(key)}
 
 
-def profile_view(db: Session, profile: Profile) -> dict[str, Any]:
+def secret_hint(secrets, stored: str | None) -> dict[str, Any]:
+    """`{configured, last4}` for a stored secret: never the secret itself."""
+    if not stored:
+        return {"configured": False, "last4": None}
+    try:
+        plain = secrets.decrypt(stored) if secrets is not None else ""
+    except ValueError:
+        plain = ""
+    return {"configured": True, "last4": plain[-4:] if len(plain) >= 12 else None}
+
+
+def graph_view(db: Session, profile: Profile, secrets=None) -> dict[str, Any]:
+    """Official API settings of a profile, without secrets."""
+    from .staging import stager_status  # noqa: PLC0415 - import cycle
+
+    state = dict(profile.graph_state or {})
+    return {
+        "flavor": profile.graph_flavor or "instagram",
+        "token": secret_hint(secrets, profile.graph_token),
+        "token_expires_at": iso(profile.graph_token_expires_at),
+        "token_expires_estimated": bool(state.get("expires_estimated")),
+        "token_refreshed_at": state.get("refreshed_at"),
+        "token_refresh_error": state.get("last_error"),
+        "token_refresh_attempt_at": state.get("last_attempt_at"),
+        "token_invalid": state.get("invalid"),
+        "user_id": profile.graph_user_id,
+        "app_id": profile.graph_app_id,
+        "app_secret": secret_hint(secrets, profile.graph_app_secret),
+        "stager_ready": stager_status(db)["ready"],
+    }
+
+
+def profile_view(db: Session, profile: Profile, secrets=None) -> dict[str, Any]:
+    caps = capabilities(profile)
     return {
         "id": profile.id,
         "name": profile.name,
@@ -307,6 +355,12 @@ def profile_view(db: Session, profile: Profile) -> dict[str, Any]:
         "enabled": profile.enabled,
         "instagram": {"expected_username": profile.expected_username, "session_set": bool(profile.ig_session),
                       "device": profile.device, "dry_run": profile.dry_run},
+        "backend": backend_of(profile),
+        "backend_label": backend_label(profile),
+        "graph": graph_view(db, profile, secrets),
+        "ai_label": bool(profile.ai_label if profile.ai_label is not None else True),
+        "available_action_types": caps["actions"],
+        "available_change_types": caps["changes"],
         "policies": policies_of(profile),
         "inbound": _inbound_public(profile),
         "required_disclosure": profile.required_disclosure,
@@ -352,13 +406,20 @@ def agent_view(agent: Agent) -> dict[str, Any]:
 
 def profile_for_agent(db: Session, profile: Profile) -> dict[str, Any]:
     used = usage_today(db, profile.id)
+    caps = capabilities(profile)
     return {
         "name": profile.name,
         "description": profile.description,
         "instagram_username": (profile.account or {}).get("username") or profile.expected_username or None,
         "dry_run": profile.dry_run,
+        "backend": backend_of(profile),
+        "backend_label": backend_label(profile),
+        "available_action_types": caps["actions"],
+        "available_change_types": caps["changes"],
+        "available_reads": caps["reads"],
         "required_disclosure": profile.required_disclosure or None,
-        "auto_captions": bool(profile.auto_captions),
+        "auto_captions": bool(profile.auto_captions) if backend_of(profile) == "app" else False,
+        "ai_label": bool(profile.ai_label) if backend_of(profile) == "graph" else None,
         "policies": {t: p | {"used_today": used.get(t, 0)} for t, p in policies_of(profile).items()},
         "posts_published_today": used.get("post", 0),
         "inbound_filter": bool((profile.inbound or {}).get("enabled", True)),

@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .. import actions, post_changes, posts, reads
-from ..backends import Unsupported
+from ..backends import Unsupported, backend_of
 from ..context import AppContext
 from ..errors import ApiError
 from ..igpool import WrongAccount
@@ -72,7 +72,7 @@ def get_profile(auth: AgentAuth = Depends(require_agent), db: Session = Depends(
 def list_profiles(auth: AgentAuth = Depends(require_agent)) -> list[dict[str, Any]]:
     """Names to use in the `X-APG-Profile` header. Policies and caps of each one: `GET /profile`."""
     return [{"name": p.name, "instagram_username": (p.account or {}).get("username") or p.expected_username or None,
-             "dry_run": p.dry_run, "enabled": p.enabled} for p in auth.profiles]
+             "dry_run": p.dry_run, "enabled": p.enabled, "backend": backend_of(p)} for p in auth.profiles]
 
 
 # =========================================================================== posts

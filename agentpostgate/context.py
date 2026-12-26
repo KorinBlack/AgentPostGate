@@ -6,6 +6,7 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, Iterator
 
 import httpx
@@ -16,6 +17,7 @@ from . import __version__
 from .config import Config
 from .db import Base, make_engine, make_session_factory
 from .fields import resolve_config
+from .migrate import add_missing_columns
 from .models import (
     ActionEvent,
     ActionRequest,
@@ -70,9 +72,12 @@ class AppContext:
         notification_retry_delays: tuple[float, ...] = (2.0, 10.0),
         ig_transport: httpx.BaseTransport | None = None,
         ig_sleep=None,
+        meta_transport: httpx.BaseTransport | None = None,
+        google_transport: httpx.BaseTransport | None = None,
     ):
         from .igpool import IgPool  # noqa: PLC0415 - avoid an import cycle
         from .inbound_service import InboundService  # noqa: PLC0415
+        from .staging import StagingService  # noqa: PLC0415
         from .worker import Worker  # noqa: PLC0415
 
         self.config = config
@@ -88,7 +93,11 @@ class AppContext:
         self.notifications = NotificationDispatcher(
             self, sync=sync_notifications, retry_delays=notification_retry_delays
         )
+        # Official APIs: Meta (graph.instagram.com, graph.facebook.com, rupload.facebook.com) and Google (Drive).
+        self.meta_transport = meta_transport
+        self.google_transport = google_transport
         self.ig = IgPool(self, transport=ig_transport, sleep=ig_sleep)
+        self.staging = StagingService(self, transport=google_transport)
         self.inbound = InboundService(self)
         self.worker = Worker(self)
         self.bootstrap_password: str | None = None
@@ -104,6 +113,7 @@ class AppContext:
 
     def init_db(self, *, bootstrap: bool = True) -> None:
         Base.metadata.create_all(self.engine)
+        add_missing_columns(self.engine)
         with self.session() as db:
             if bootstrap:
                 self._bootstrap_operator(db)
@@ -162,6 +172,7 @@ class AppContext:
         self.worker.stop()
         self.notifications.shutdown()
         self.ig.close()
+        self.staging.close()
         self.http.close()
         self.engine.dispose()
 
@@ -216,7 +227,28 @@ def snapshot(obj: Any) -> tuple[str, dict[str, Any]]:
             "comment": "Reasons: " + ", ".join(obj.reasons or []), "decision_comment": None, "decided_by": None,
             "error": None, "created_at": iso(obj.first_seen_at),
         }
+    if isinstance(obj, Notice):
+        return obj.route, {
+            "kind": obj.kind, "id": obj.id, "status": obj.status, "subject": obj.subject,
+            "profile": obj.profile_name, "from": "system", "to": [obj.profile_name] if obj.profile_name else [],
+            "comment": "", "decision_comment": None, "decided_by": None, "error": obj.error,
+            "created_at": iso(utcnow()),
+        }
     raise TypeError(f"Cannot notify about {type(obj).__name__}")
+
+
+@dataclass
+class Notice:
+    """An operator alert that is not about a post, an interaction or a held text (tokens, media staging)."""
+
+    kind: str  # "profile" | "staging"
+    id: str
+    subject: str
+    route: str  # dashboard route, e.g. "profiles/3"
+    error: str | None = None
+    status: str = "error"
+    profile_id: int | None = None
+    profile_name: str = ""
 
 
 class NotificationDispatcher:

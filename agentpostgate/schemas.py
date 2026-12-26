@@ -31,7 +31,7 @@ class ActionSubmit(BaseModel):
     type: ActionType
     media_id: str | None = Field(None, max_length=64)
     user_id: str | None = Field(None, max_length=32)
-    thread_id: str | None = Field(None, max_length=64)
+    thread_id: str | None = Field(None, max_length=256)
     comment_id: str | None = Field(None, max_length=32)
     text: str | None = Field(None, max_length=2200)
     reason: str = Field("", max_length=4000, description="Why: shown to the reviewer.")
@@ -117,6 +117,15 @@ class InboundIn(BaseModel):
     fail_closed: bool = False
 
 
+class GraphIn(BaseModel):
+    """Official Instagram API settings of a profile. Secrets are write-only like the session."""
+
+    flavor: Literal["instagram", "facebook"] | None = Field(None, description="null keeps the stored flavour.")
+    token: str | None = Field("", max_length=4000, description="Write-only. '' keeps the stored one, null clears.")
+    app_id: str | None = Field(None, max_length=64, description="Facebook flavour. null keeps the stored one.")
+    app_secret: str | None = Field("", max_length=500, description="Write-only, facebook flavour.")
+
+
 class ProfileIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     description: str = Field("", max_length=2000)
@@ -127,6 +136,10 @@ class ProfileIn(BaseModel):
     required_disclosure: str = Field("", max_length=200)
     notify_mode: Literal["add", "replace"] = "add"
     auto_captions: bool = True
+    backend: Literal["app", "graph"] | None = Field(None, description="null: APG_IG_BACKEND for a new profile, "
+                                                                      "unchanged on update.")
+    graph: GraphIn | None = Field(None, description="Official API settings; null keeps them.")
+    ai_label: bool | None = Field(None, description="Official API: label posts as AI-generated (default true).")
 
 
 class AgentIn(BaseModel):
@@ -151,6 +164,18 @@ class ChannelIn(BaseModel):
 
 class SettingsIn(BaseModel):
     dashboard_url: str = Field("", max_length=500)
+
+
+class StagingIn(BaseModel):
+    """Google Drive staging settings. ``client_secret`` is write-only: '' keeps it, null clears it."""
+
+    client_id: str | None = Field(None, max_length=300)
+    client_secret: str | None = Field("", max_length=300)
+    url_template: str | None = Field(None, max_length=500)
+
+
+class StagingCodeIn(BaseModel):
+    code: str = Field(min_length=1, max_length=4000, description="The redirected URL, or just its code.")
 
 
 class OperatorIn(BaseModel):

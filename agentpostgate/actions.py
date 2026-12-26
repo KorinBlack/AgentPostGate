@@ -11,7 +11,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .backends import available_actions, backend_label, has_credentials
+from .backends import available_actions, backend_label, backend_of, has_credentials
 from .context import AppContext
 from .errors import ApiError
 from .instagram.client import InstagramError
@@ -105,6 +105,8 @@ def create_action(ctx: AppContext, db: Session, profile: Profile, api_key_id: in
         raise ApiError(429, f"Daily cap reached for {data.type} ({used}/{policy['daily_cap']}). Try tomorrow.",
                        code="daily_cap")
     target, context = _context(ctx, profile, data)
+    if backend_of(profile) == "graph":
+        db.refresh(profile)  # the pool may have just recorded the account
     if data.type == "delete_comment" and target.get("media_owner_pk") and \
             target["media_owner_pk"] != str((profile.account or {}).get("pk") or ""):
         raise ApiError(403, "Comments can only be deleted under the profile's own posts.", code="not_own_media")

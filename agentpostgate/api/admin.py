@@ -11,9 +11,11 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from .. import __version__, actions, post_changes, posts
+from ..backends import BACKENDS, GRAPH_FLAVORS, backend_of, capabilities_for, label_for, tokens
 from ..context import AppContext, get_runtime_settings, set_runtime_settings
 from ..errors import ApiError
 from ..fields import describe
+from ..gdrive import StagingError
 from ..instagram.device import DeviceProfile
 from ..models import (
     ActionRequest,
@@ -49,6 +51,8 @@ from ..schemas import (
     ProfileIn,
     RequiredDecisionIn,
     SettingsIn,
+    StagingCodeIn,
+    StagingIn,
 )
 from ..security import hash_password
 from ..serializers import (
@@ -103,7 +107,10 @@ def _counts(db: Session, model, profile_id: int | None = None) -> dict[str, int]
 # =========================================================================== meta
 
 @router.get("/meta")
-def meta() -> dict[str, Any]:
+def meta(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    backends = {"app": capabilities_for("app", None) | {"label": label_for("app", None)}}
+    for flavor in GRAPH_FLAVORS:
+        backends[f"graph:{flavor}"] = capabilities_for("graph", flavor) | {"label": label_for("graph", flavor)}
     return {
         "version": __version__,
         "post_statuses": list(PostStatus.ALL),
@@ -116,6 +123,10 @@ def meta() -> dict[str, Any]:
         "device_defaults": DeviceProfile().to_dict(),
         "notifiers": [describe(cls) for cls in NOTIFIERS.values()],
         "events": [{"type": key, "label": label} for key, label in EVENT_TYPES.items()],
+        "backend_default": ctx.config.ig_backend,
+        "backends": backends,
+        "backend_names": list(BACKENDS),
+        "graph_api_version": ctx.config.graph_api_version,
     }
 
 
@@ -436,25 +447,25 @@ def _get_profile(db: Session, profile_id: int) -> Profile:
 
 
 @router.get("/profiles")
-def list_profiles(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+def list_profiles(db: Session = Depends(get_db), ctx: AppContext = Depends(get_ctx)) -> list[dict[str, Any]]:
     profiles = db.scalars(select(Profile).order_by(func.lower(Profile.name))).all()
-    return [profile_view(db, p) for p in profiles]
+    return [profile_view(db, p, ctx.secrets) for p in profiles]
 
 
 @router.post("/profiles", status_code=201)
 def add_profile(data: ProfileIn, db: Session = Depends(get_db), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-    return profile_view(db, create_profile(ctx, db, data))
+    return profile_view(db, create_profile(ctx, db, data), ctx.secrets)
 
 
 @router.get("/profiles/{profile_id}")
-def get_profile(profile_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
-    return profile_view(db, _get_profile(db, profile_id))
+def get_profile(profile_id: int, db: Session = Depends(get_db), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    return profile_view(db, _get_profile(db, profile_id), ctx.secrets)
 
 
 @router.put("/profiles/{profile_id}")
 def edit_profile(profile_id: int, data: ProfileIn, db: Session = Depends(get_db),
                  ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-    return profile_view(db, update_profile(ctx, db, _get_profile(db, profile_id), data))
+    return profile_view(db, update_profile(ctx, db, _get_profile(db, profile_id), data), ctx.secrets)
 
 
 @router.delete("/profiles/{profile_id}")
@@ -471,6 +482,28 @@ def test_profile(profile_id: int, db: Session = Depends(get_db), ctx: AppContext
     except ApiError as exc:
         return {"ok": False, "message": exc.message}
     return {"ok": True, "message": f"Connected as @{account.get('username')}.", "account": account}
+
+
+@router.post("/profiles/{profile_id}/graph/verify")
+def verify_graph_token(profile_id: int, db: Session = Depends(get_db),
+                       ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """Official API: check the saved token (account, expected username, expiry) and store the account id."""
+    profile = _get_profile(db, profile_id)
+    result = tokens.verify(ctx, db, profile)
+    db.refresh(profile)
+    return result | {"profile": profile_view(db, profile, ctx.secrets)}
+
+
+@router.post("/profiles/{profile_id}/graph/refresh")
+def refresh_graph_token(profile_id: int, db: Session = Depends(get_db),
+                        ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """Official API: refresh the saved token now (the worker also does it when due)."""
+    profile = _get_profile(db, profile_id)
+    if backend_of(profile) != "graph":
+        raise ApiError(409, "This profile uses the Instagram app API, not the official API.", code="invalid_state")
+    result = tokens.refresh(ctx, profile.id)
+    db.refresh(profile)
+    return result | {"profile": profile_view(db, profile, ctx.secrets)}
 
 
 # =========================================================================== agents
@@ -592,6 +625,53 @@ def put_settings(data: SettingsIn, db: Session = Depends(get_db), ctx: AppContex
     set_runtime_settings(db, {"dashboard_url": url})
     db.commit()
     return {**get_runtime_settings(db), "public_url_env": ctx.config.public_url}
+
+
+# =========================================================================== media staging (Google Drive)
+
+def _staging_errors(fn):
+    try:
+        return fn()
+    except StagingError as exc:
+        raise ApiError(409, str(exc), code="staging_error") from exc
+
+
+@router.get("/staging")
+def get_staging(db: Session = Depends(get_db), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    return ctx.staging.public_view(db)
+
+
+@router.put("/staging")
+def put_staging(data: StagingIn, db: Session = Depends(get_db), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    ctx.staging.update(db, client_id=data.client_id, client_secret=data.client_secret,
+                       url_template=data.url_template)
+    return ctx.staging.public_view(db)
+
+
+@router.post("/staging/authorize")
+def staging_authorize(db: Session = Depends(get_db), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """Start the Google consent (PKCE): open ``url``, then paste the redirected address into /complete."""
+    return {"url": _staging_errors(lambda: ctx.staging.authorize_url(db))}
+
+
+@router.post("/staging/authorize/complete")
+def staging_complete(data: StagingCodeIn, db: Session = Depends(get_db),
+                     ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    _staging_errors(lambda: ctx.staging.complete(db, data.code))
+    return ctx.staging.public_view(db)
+
+
+@router.post("/staging/disconnect")
+def staging_disconnect(db: Session = Depends(get_db), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    ctx.staging.disconnect(db)
+    return ctx.staging.public_view(db)
+
+
+@router.post("/staging/test")
+def staging_test(db: Session = Depends(get_db), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """Stage a tiny JPEG, fetch its public URL, compare the bytes, unstage."""
+    result = ctx.staging.test(db)
+    return result | {"staging": ctx.staging.public_view(db)}
 
 
 # =========================================================================== operators

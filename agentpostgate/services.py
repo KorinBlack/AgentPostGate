@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from sqlalchemy import func, select, update
@@ -29,7 +29,7 @@ from .notifiers import EVENT_TYPES
 from .notifiers import REGISTRY as NOTIFIERS
 from .schemas import AgentIn, ChannelIn, ProfileIn
 from .security import generate_api_key, hash_password
-from .utils import utcnow
+from .utils import iso, utcnow
 
 log = logging.getLogger("agentpostgate")
 
@@ -161,7 +161,55 @@ def _validate_profile(ctx: AppContext, db: Session, data: ProfileIn, existing: P
         raise ApiError(422, "The classifier needs a URL and a model.", code="invalid_field",
                        field="inbound.classifier_url")
     values["inbound"] = inbound
+    _graph_values(ctx, data, existing, values)
     return values
+
+
+GRAPH_TOKEN_DAYS = 60  # long-lived tokens of both login flavours
+
+
+def _graph_values(ctx: AppContext, data: ProfileIn, existing: Profile | None, values: dict[str, Any]) -> None:
+    """Backend choice and official API settings (secrets write-only: '' keeps, null clears)."""
+    backend = data.backend or (existing.backend if existing is not None else ctx.config.ig_backend)
+    values["backend"] = backend
+    if existing is not None and existing.backend != backend:
+        values["account"] = None  # the account check belongs to the other backend
+    if data.ai_label is not None:
+        values["ai_label"] = data.ai_label
+    elif existing is None:
+        values["ai_label"] = True
+    g = data.graph
+    if g is None:
+        return
+    flavor = g.flavor or (existing.graph_flavor if existing is not None else "instagram")
+    values["graph_flavor"] = flavor
+    reset_identity = existing is not None and flavor != existing.graph_flavor
+    if g.app_id is not None:
+        app_id = g.app_id.strip()
+        if app_id and not app_id.isdigit():
+            raise ApiError(422, "The Meta app id is a number (App Dashboard › App settings › Basic).",
+                           code="invalid_field", field="graph.app_id")
+        values["graph_app_id"] = app_id or None
+    if g.app_secret is None:
+        values["graph_app_secret"] = None
+    elif g.app_secret.strip():
+        values["graph_app_secret"] = ctx.secrets.encrypt(g.app_secret.strip())
+    if g.token is None:
+        values.update(graph_token=None, graph_token_expires_at=None, graph_state=None)
+        reset_identity = True
+    elif g.token.strip():
+        token = g.token.strip()
+        if len(token) < 20 or any(ch.isspace() for ch in token):
+            raise ApiError(422, "That does not look like an access token.", code="invalid_field", field="graph.token")
+        now = utcnow()
+        values.update(graph_token=ctx.secrets.encrypt(token),
+                      graph_token_expires_at=now + timedelta(days=GRAPH_TOKEN_DAYS),
+                      graph_state={"refreshed_at": iso(now), "expires_estimated": True})
+        reset_identity = True
+    if reset_identity:
+        values["graph_user_id"] = None
+        if backend == "graph":
+            values["account"] = None
 
 
 def create_profile(ctx: AppContext, db: Session, data: ProfileIn) -> Profile:

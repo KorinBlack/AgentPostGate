@@ -435,6 +435,8 @@ def publish_post(ctx: AppContext, db: Session, post_id: str) -> PostRequest:
     bump_usage(db, profile.id, "post")
     db.add(_event(post.id, "published", "system",
                   "Dry run: nothing was sent to Instagram." if result.get("dry_run") else result.get("url")))
+    for note in result.get("notes") or []:
+        db.add(_event(post.id, "note", "system", note))
     from .post_changes import queue_archive_of_replaced  # noqa: PLC0415 - import cycle
 
     queue_archive_of_replaced(db, post)
@@ -449,6 +451,7 @@ def _upload(ctx: AppContext, profile: Profile, post: PostRequest) -> dict[str, A
     request = PublishRequest(
         post_id=post.id, profile_id=profile.id, kind=post.kind, caption=post.caption,
         media_paths=[asset_path(ctx, post.id, a) for a in post.media_assets],
+        content_types=[a.content_type for a in post.media_assets],
         cover_path=asset_path(ctx, post.id, cover) if cover is not None else None,
         cover_generated=bool(cover.generated) if cover is not None else False,
         alt_texts=list(post.alt_texts or []), share_to_feed=post.share_to_feed, auto_captions=bool(captions),

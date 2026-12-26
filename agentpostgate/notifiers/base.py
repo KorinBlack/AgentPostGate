@@ -19,6 +19,9 @@ EVENT_TYPES: dict[str, str] = {
     "action.created": "Interaction awaiting review",
     "action.failed": "Interaction failed",
     "quarantine.held": "Incoming text held as possible prompt injection",
+    "profile.token_invalid": "Official API token refused by Meta",
+    "profile.token_refresh_failed": "Official API token could not be refreshed",
+    "staging.reauth_required": "Google Drive media staging needs a new authorization",
 }
 
 
