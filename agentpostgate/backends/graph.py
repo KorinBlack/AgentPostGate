@@ -1,5 +1,8 @@
 """The official Instagram Platform API backend (Graph API), Instagram Login or Facebook Login flavour.
 
+The Facebook flavour also covers Unified Login (Business Integration System User tokens, no Page needed):
+same host, same ``instagram_*`` permissions, the account comes from ``/me/assigned_instagram_accounts``.
+
 Publishing: media are fetched by Meta from public URLs, so images (always converted to JPEG), covers and,
 with Instagram Login, videos are staged first (:mod:`agentpostgate.staging`) and unstaged right after.
 With Facebook Login a reel's video is uploaded directly to ``rupload.facebook.com``. Containers are polled
@@ -111,28 +114,49 @@ class GraphBackend:
             return {"user_id": str(data.get("id") or known_user_id), "username": data.get("username"),
                     "account_type": "BUSINESS"}
         accounts: list[dict] = []
+        kind = "user"
+        # Unified Login (the only setup offered to new Meta apps): a Business Integration System User token,
+        # no Page involved; /me is the system user and the shared accounts are listed here.
         try:
-            pages = client.get("/me/accounts", {"fields": "name,instagram_business_account{id,username}"},
-                               what="Pages of the token")
-            accounts = [p["instagram_business_account"] for p in pages.get("data") or []
-                        if isinstance(p.get("instagram_business_account"), dict)]
+            shared = client.get("/me/assigned_instagram_accounts", {"fields": "id,username"},
+                                what="Instagram accounts shared with the app")
+            accounts = [a for a in shared.get("data") or [] if isinstance(a, dict) and a.get("id")]
+            kind = "system_user" if accounts else kind
         except TokenInvalid:
             raise
         except InstagramError:
-            page = client.get("/me", {"fields": "id,name,instagram_business_account{id,username}"},
-                              what="Page of the token")  # a Page token
-            if isinstance(page.get("instagram_business_account"), dict):
-                accounts = [page["instagram_business_account"]]
+            pass  # a Facebook user or Page token: the edge does not exist there
         if not accounts:
-            raise InstagramError("No Instagram professional account is connected to the Facebook Pages this token "
-                                 "can see. Connect the account to a Page and grant pages_show_list.")
+            try:
+                pages = client.get("/me/accounts", {"fields": "name,instagram_business_account{id,username}"},
+                                   what="Pages of the token")
+                accounts = [p["instagram_business_account"] for p in pages.get("data") or []
+                            if isinstance(p.get("instagram_business_account"), dict)]
+            except TokenInvalid:
+                raise
+            except InstagramError:
+                try:
+                    page = client.get("/me", {"fields": "id,name,instagram_business_account{id,username}"},
+                                      what="Page of the token")  # a Page token
+                except TokenInvalid:
+                    raise
+                except InstagramError:
+                    page = {}
+                if isinstance(page.get("instagram_business_account"), dict):
+                    accounts, kind = [page["instagram_business_account"]], "page"
+        if not accounts:
+            raise InstagramError(
+                "No Instagram professional account found for this token. Unified Login: select the account when "
+                "you generate the token (it must belong to the app's business portfolio, with instagram_basic). "
+                "Facebook Login: connect the account to a Facebook Page and grant pages_show_list.")
         wanted = (expected or "").strip().lstrip("@").lower()
         match = next((a for a in accounts if (a.get("username") or "").lower() == wanted), None) if wanted else None
         if match is None and len(accounts) > 1:
             found = ", ".join(f"@{a.get('username')}" for a in accounts)
             raise InstagramError(f"The token sees several Instagram accounts ({found}) and none is @{wanted}.")
         match = match or accounts[0]
-        return {"user_id": str(match["id"]), "username": match.get("username"), "account_type": "BUSINESS"}
+        return {"user_id": str(match["id"]), "username": match.get("username"), "account_type": "BUSINESS",
+                "token_kind": kind}
 
     # ------------------------------------------------------------------ mapping
     def _media_fields(self) -> str:

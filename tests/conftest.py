@@ -173,6 +173,8 @@ class FakeMeta:
         self.errors: dict[str, tuple[int, dict]] = {}  # regex on "METHOD host/path" -> (HTTP status, error)
         self.messages_sent: list[dict] = []
         self.last_inbound_hours = -1.0  # the fan's last message, relative to now
+        self.unified = False  # True: the token is a Unified Login (Business Integration System User) token
+        self.unified_expires_at = 0  # debug_token of that token: 0 = never expires
         self.next = 1000
         self.comments = [
             {"id": "17950000000000001", "text": "Che GPU usi per i modelli locali?", "username": "fan_1",
@@ -243,11 +245,21 @@ class FakeMeta:
             assert params["grant_type"] == "fb_exchange_token" and params["client_secret"]
             return ok({"access_token": "EAAB-long-lived-" + "l" * 30, "token_type": "bearer", "expires_in": 5183944})
         if p == "/debug_token":
+            if self.unified:
+                return ok({"data": {"is_valid": True, "expires_at": self.unified_expires_at, "type": "SYSTEM_USER"}})
             return ok({"data": {"is_valid": True, "expires_at": 1893456000, "type": "USER"}})
         if p == "/me" and host == "graph.instagram.com":
             return ok({"id": "app-scoped-1", "user_id": IG_ID, "username": self.username, "account_type": "BUSINESS",
                        "name": "Nova", "followers_count": 120, "follows_count": 10, "media_count": 7})
+        if p == "/me/assigned_instagram_accounts":  # Unified Login: only on system user tokens
+            if not self.unified:
+                return httpx.Response(400, json={"error": {"message": "(#100) Tried accessing nonexisting field "
+                                                           "(assigned_instagram_accounts) on node type (User)",
+                                                           "type": "OAuthException", "code": 100}})
+            return ok({"data": [{"id": IG_ID, "username": self.username}], "paging": {"cursors": {"after": "A"}}})
         if p == "/me/accounts":
+            if self.unified:  # the system user has no Pages
+                return ok({"data": []})
             return ok({"data": [{"name": "Nova page", "id": "1001",
                                  "instagram_business_account": {"id": IG_ID, "username": self.username}}]})
         if p == f"/{IG_ID}" and method == "GET":

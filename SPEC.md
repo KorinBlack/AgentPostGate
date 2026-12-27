@@ -320,7 +320,8 @@ inbound filter are the same for both.
 
 **Graph flavours** (`Profile.graph_flavor`, per profile): `instagram` = Instagram Login
 (`https://graph.instagram.com/<ver>`), `facebook` = Facebook Login for Business
-(`https://graph.facebook.com/<ver>`, the account linked to a Page). `<ver>` is `APG_GRAPH_API_VERSION`
+(`https://graph.facebook.com/<ver>`, the account linked to a Page) or Unified Login (same host, Business
+Integration System User token, no Page). `<ver>` is `APG_GRAPH_API_VERSION`
 (default `v27.0`), defined in one place.
 
 **Capabilities.** Unsupported operations raise `Unsupported` → HTTP `409 code=unsupported_by_backend`
@@ -379,15 +380,18 @@ Agent API: `GET /profile` adds `backend`, `backend_label`, `available_action_typ
 only, else null); `GET /profiles` items add `backend`.
 
 **Tokens.** `POST /api/admin/profiles/{id}/graph/verify` → `{ok, message, code?, notes, account?, profile}`:
-identifies the account (`GET /me` with Instagram Login; `/me/accounts` → `instagram_business_account` with
-Facebook Login, matched on the expected username), refuses a token of another account (`code:
+identifies the account (`GET /me` with Instagram Login; with the `facebook` flavour first
+`/me/assigned_instagram_accounts` (Unified Login → `graph_state.token_kind = system_user`), then `/me/accounts` →
+`instagram_business_account`, matched on the expected username), refuses a token of another account (`code:
 wrong_account`, nothing stored), stores `graph_user_id`, `account` and the expiry. With Facebook Login and app
-credentials it first exchanges the token (`/oauth/access_token?grant_type=fb_exchange_token`) and reads the
-real expiry with `debug_token` (`expires_at = 0` → `never_expires`). `POST /api/admin/profiles/{id}/graph/refresh`
+credentials it exchanges a user token (`/oauth/access_token?grant_type=fb_exchange_token`; never a system user
+token) and reads the real expiry with `debug_token` (`expires_at = 0` → `never_expires`; a system user token
+without app credentials is assumed never to expire, Meta's default). `POST /api/admin/profiles/{id}/graph/refresh`
 refreshes at once. The worker refreshes, at every tick, tokens last refreshed ≥ 30 days ago or expiring
 within 10 days (Instagram Login: `GET graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token`;
 Facebook Login: `fb_exchange_token`, needs app id and secret); a failure records `last_error`, is retried
-after 12 h and emits `profile.token_refresh_failed`.
+after 12 h and emits `profile.token_refresh_failed`. System user tokens are never refreshed: one that expires
+becomes due 10 days before the expiry and fails with a message asking for a new token.
 
 **Media staging.** `MediaStager` interface (`stage(bytes, content_type, name) → handle with public url`,
 `unstage(handle)`); one implementation, `GoogleDriveStager`: OAuth 2.0 installed-app flow with PKCE

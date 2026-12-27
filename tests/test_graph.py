@@ -444,6 +444,68 @@ def test_verify_facebook_flavour_exchanges_and_finds_the_account(admin, client, 
     assert stored.startswith("EAAB-long-lived-")
 
 
+def test_verify_unified_login_token_finds_the_shared_account(admin, client, ctx, meta, google, reel_mp4):
+    """New Meta apps only offer Unified Login: a system user token, no Page, never exchanged."""
+    meta.unified = True
+    profile = make_graph_profile(admin, flavor="facebook")
+    result = admin.post(f"/api/admin/profiles/{profile.id}/graph/verify").json()
+    assert result["ok"] is True, result
+    assert not any(c.endswith("/oauth/access_token") for c in meta.calls())  # fb_exchange_token is for user tokens
+    assert any(c.endswith("/me/assigned_instagram_accounts") for c in meta.calls())
+    graph = result["profile"]["graph"]
+    assert graph["user_id"] == IG_ID and graph["token_never_expires"] is True
+    assert result["profile"]["account"]["username"] == "nova_test"
+    with ctx.session() as db:
+        p = db.get(Profile, profile.id)
+        assert ctx.secrets.decrypt(p.graph_token) == FB_TOKEN and p.graph_state["token_kind"] == "system_user"
+    _age_token(ctx, profile.id, days=90)
+    ctx.worker.tick()  # never expires: nothing to refresh, no failure
+    assert admin.get(f"/api/admin/profiles/{profile.id}").json()["graph"]["token_refresh_error"] is None
+    files = [("media", ("reel.mp4", reel_mp4, "video/mp4"))]
+    post = submit_post(client, profile, kind="reel", files=files).json()
+    assert _publish(admin, ctx, post["id"])["status"] == "published"
+    assert meta.uploads and meta.published
+
+
+def test_unified_login_token_with_expiry_is_only_warned_about(admin, client, ctx, meta, hooks):
+    _channel(admin, ["profile.token_refresh_failed"])
+    meta.unified = True
+    meta.unified_expires_at = int((utcnow() + timedelta(days=60)).timestamp()) + 7200
+    profile = make_graph_profile(admin, flavor="facebook")
+    result = admin.post(f"/api/admin/profiles/{profile.id}/graph/verify").json()
+    assert result["ok"] is True and any("cannot renew" in n for n in result["notes"]), result
+    _age_token(ctx, profile.id, days=40)
+    ctx.worker.tick()  # 60 days left: not due, even if "refreshed" long ago
+    assert hooks.events() == []
+    with ctx.session() as db:
+        p = db.get(Profile, profile.id)
+        p.graph_token_expires_at = utcnow() + timedelta(days=5)
+        db.commit()
+    ctx.worker.tick()
+    assert hooks.events() == ["profile.token_refresh_failed"]
+    assert not any(c.endswith("/oauth/access_token") for c in meta.calls())
+    error = admin.get(f"/api/admin/profiles/{profile.id}").json()["graph"]["token_refresh_error"]
+    assert "cannot be renewed" in error and "Meta App Dashboard" in error
+
+
+def test_verify_unified_login_without_app_credentials_assumes_never(admin, client, ctx, meta):
+    meta.unified = True
+    profile = make_graph_profile(admin, flavor="facebook", graph={"app_id": "", "app_secret": None})
+    result = admin.post(f"/api/admin/profiles/{profile.id}/graph/verify").json()
+    assert result["ok"] is True, result
+    assert result["profile"]["graph"]["token_never_expires"] is True
+    assert any("never expire" in n for n in result["notes"])
+    assert not any("/debug_token" in c for c in meta.calls())
+
+
+def test_identify_reports_a_token_without_accounts(admin, client, ctx, meta):
+    profile = make_graph_profile(admin, flavor="facebook")
+    meta.errors[r"GET graph\.facebook\.com/v27\.0/me/accounts$"] = (400, {"message": "(#100) nope", "code": 100})
+    meta.errors[r"GET graph\.facebook\.com/v27\.0/me$"] = (400, {"message": "(#100) nope", "code": 100})
+    result = admin.post(f"/api/admin/profiles/{profile.id}/graph/verify").json()
+    assert result["ok"] is False and "Unified Login" in result["message"] and "Facebook Page" in result["message"]
+
+
 def _age_token(ctx, profile_id, days=31):
     with ctx.session() as db:
         p = db.get(Profile, profile_id)

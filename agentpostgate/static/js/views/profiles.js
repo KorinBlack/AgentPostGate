@@ -474,7 +474,7 @@ export function createProfiles(app, route) {
       "select",
       { class: "select", id: "ig-flavor", "aria-describedby": "ig-flavor-help" },
       h("option", { value: "instagram" }, "Instagram Login (graph.instagram.com)"),
-      h("option", { value: "facebook" }, "Facebook Login for Business (graph.facebook.com)"),
+      h("option", { value: "facebook" }, "Facebook Login for Business or Unified Login (graph.facebook.com)"),
     );
     flavor.value = m.graph_flavor;
     flavor.addEventListener("change", () => { m.graph_flavor = flavor.value; s.testResult = null; markDirty(); rerenderEditor(); });
@@ -485,14 +485,14 @@ export function createProfiles(app, route) {
         h("label", { for: "ig-flavor" }, "Login flavour"),
         flavor,
         h("div", { class: "help", id: "ig-flavor-help" }, m.graph_flavor === "facebook"
-          ? "The Instagram account is linked to a Facebook Page. Reel videos are uploaded directly to Meta; photos still need media staging. Published posts can be deleted."
+          ? "Unified Login (the only setup of new Meta apps: no Facebook Page needed) or an account linked to a Facebook Page. Reel videos are uploaded directly to Meta; photos still need media staging. Published posts can be deleted."
           : "The Instagram account logs in directly, no Facebook Page needed. Every photo and video is fetched by Meta from a staged public URL."),
       ),
       secretField({
         id: "ig-graph-token",
         label: "Access token",
         help: m.graph_flavor === "facebook"
-          ? "A user access token with instagram_basic, instagram_content_publish, instagram_manage_comments, instagram_manage_messages, pages_show_list and pages_read_engagement. With the app id and secret below, Verify exchanges it for a long-lived one."
+          ? "Unified Login: the system-user token from API setup with Unified login › Generate token (instagram_basic, instagram_content_publish, instagram_manage_comments, instagram_manage_messages). Facebook Login: a user token with the same permissions plus pages_show_list and pages_read_engagement. With the app id and secret below, Verify reads the expiry and extends user tokens."
           : "A long-lived Instagram user token with instagram_business_basic, instagram_business_content_publish, instagram_business_manage_comments and instagram_business_manage_messages. Stored encrypted and never shown again.",
         state: m.graph_token,
         placeholder: "Paste the access token",

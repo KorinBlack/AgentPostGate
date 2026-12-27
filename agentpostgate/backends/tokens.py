@@ -6,6 +6,9 @@
 - Facebook Login: user tokens are exchanged for long-lived ones with ``fb_exchange_token`` (needs the
   Meta app id and secret, stored encrypted on the profile); ``debug_token`` tells the real expiry
   (0 = never, e.g. Page tokens, which are then never refreshed).
+- Unified Login (same flavour, the only setup of new Meta apps): Business Integration System User tokens
+  never expire by default; they are not exchanged, ``debug_token`` (with app id and secret) tells whether the
+  login configuration made them expire, and then the worker can only warn before the expiry.
 
 The worker refreshes a token when it was last refreshed more than 30 days ago or expires within 10 days;
 a failure is retried after 12 hours and reported with the ``profile.token_refresh_failed`` event.
@@ -74,10 +77,12 @@ def is_due(profile: Profile, now=None) -> bool:
     attempted = _ts(state.get("last_attempt_at"))
     if state.get("last_error") and attempted and now - attempted < RETRY_AFTER:
         return False
+    expires = profile.graph_token_expires_at
+    if state.get("token_kind") == "system_user":  # cannot be renewed: only the expiry warning is due
+        return expires is not None and expires - now <= REFRESH_BEFORE_EXPIRY
     refreshed = _ts(state.get("refreshed_at"))
     if refreshed is None or now - refreshed >= REFRESH_AGE:
         return True
-    expires = profile.graph_token_expires_at
     return expires is not None and expires - now <= REFRESH_BEFORE_EXPIRY
 
 
@@ -100,20 +105,35 @@ def verify(ctx: "AppContext", db: Session, profile: Profile) -> dict[str, Any]:
     exchanged = False
     with ctx.ig.lock(profile.id), _http(ctx) as http:
         try:
+            client = GraphClient(token, flavor, version=ctx.config.graph_api_version, transport=ctx.meta_transport)
+            try:
+                ident = GraphBackend.identify(client, expected=profile.expected_username)
+            finally:
+                client.close()
+            system_user = ident.get("token_kind") == "system_user"
             creds = _app_credentials(ctx, profile) if flavor == "facebook" else None
-            if flavor == "facebook" and creds is None:
-                notes.append("Without the Meta app id and secret the gate cannot extend or refresh this token.")
+            if system_user:
+                state["token_kind"] = "system_user"
+                if creds is None:  # Meta's default for these tokens: never expire
+                    expires_at, estimated, never = None, True, True
+                    notes.append("Unified Login token: Meta makes these never expire unless the login configuration "
+                                 "sets 60 days. Add the Meta app id and secret to let the gate read the real expiry.")
+            else:
+                state.pop("token_kind", None)
+                if flavor == "facebook" and creds is None:
+                    notes.append("Without the Meta app id and secret the gate cannot extend or refresh this token.")
             if creds is not None:
-                try:
-                    data = exchange_facebook_token(http, token, creds[0], creds[1], ctx.config.graph_api_version)
-                except TokenInvalid:
-                    raise
-                except InstagramError as exc:
-                    notes.append(f"The token could not be exchanged for a long-lived one: {exc}")
-                else:
-                    token, exchanged = data["access_token"], True
-                    if data.get("expires_in"):
-                        expires_at, estimated = now + timedelta(seconds=int(data["expires_in"])), False
+                if not system_user:  # system user tokens are not exchanged: fb_exchange_token is for user tokens
+                    try:
+                        data = exchange_facebook_token(http, token, creds[0], creds[1], ctx.config.graph_api_version)
+                    except TokenInvalid:
+                        raise
+                    except InstagramError as exc:
+                        notes.append(f"The token could not be exchanged for a long-lived one: {exc}")
+                    else:
+                        token, exchanged = data["access_token"], True
+                        if data.get("expires_in"):
+                            expires_at, estimated = now + timedelta(seconds=int(data["expires_in"])), False
                 try:
                     info = debug_facebook_token(http, token, creds[0], creds[1], ctx.config.graph_api_version)
                 except TokenInvalid:
@@ -129,14 +149,13 @@ def verify(ctx: "AppContext", db: Session, profile: Profile) -> dict[str, Any]:
                         else:
                             expires_at = parse_iso(iso_from_epoch(int(info["expires_at"])))
                             estimated = False
+                            if system_user:
+                                notes.append("This Unified Login token expires and the gate cannot renew it: generate "
+                                             "a new one in the Meta App Dashboard before then (the gate warns 10 days "
+                                             "ahead).")
             if flavor == "instagram":
                 notes.append("Meta does not report the expiry of Instagram Login tokens: the gate assumes 60 days "
                              "from when the token was saved or refreshed, and refreshes it after 30.")
-            client = GraphClient(token, flavor, version=ctx.config.graph_api_version, transport=ctx.meta_transport)
-            try:
-                ident = GraphBackend.identify(client, expected=profile.expected_username)
-            finally:
-                client.close()
         except (TokenInvalid, SessionInvalid) as exc:
             profile.account = {"username": None, "pk": None, "checked_at": iso(now), "error": str(exc)}
             profile.graph_state = state | {"invalid": str(exc)[:500]}
@@ -196,6 +215,11 @@ def refresh(ctx: "AppContext", profile_id: int) -> dict[str, Any]:
             with _http(ctx) as http:
                 if flavor_of(profile) == "instagram":
                     data = refresh_instagram_token(http, token)
+                elif state.get("token_kind") == "system_user":
+                    expires = profile.graph_token_expires_at
+                    raise InstagramError("Unified Login tokens cannot be renewed by the gate" + (
+                        f": this one expires on {expires:%Y-%m-%d}" if expires else "") +
+                        ". Generate a new token in the Meta App Dashboard and paste it in the profile.")
                 else:
                     creds = _app_credentials(ctx, profile)
                     if creds is None:

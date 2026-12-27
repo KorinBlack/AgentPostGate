@@ -185,13 +185,14 @@ and it does less than the app API, but it is the way Meta allows automation. Cho
 Existing profiles keep the app API until you switch them. Switching does not touch queued items: posts and
 interactions already approved run through the profile's connection at the time they run.
 
-Two login flavours, also chosen per profile:
+Two login flavours, also chosen per profile. Meta now offers new apps only **Unified Login** ("API setup with
+Unified login"), which the gate handles in the `graph.facebook.com` flavour:
 
-| | Instagram Login | Facebook Login for Business |
+| | Instagram Login | Facebook Login for Business / Unified Login |
 | --- | --- | --- |
 | API host | `graph.instagram.com` | `graph.facebook.com` |
-| Facebook Page | not needed | the Instagram account must be connected to a Page |
-| Token | long-lived Instagram user token (60 days), refreshed by the gate | Facebook user token; with the Meta app id and secret the gate exchanges it for a long-lived one and refreshes it |
+| Facebook Page | not needed | Unified Login: not needed; Facebook Login: the Instagram account must be connected to a Page |
+| Token | long-lived Instagram user token (60 days), refreshed by the gate | Unified Login: system-user token, never expires by default; Facebook Login: user token, which the gate exchanges for a long-lived one and refreshes (needs the Meta app id and secret) |
 | Reel video | fetched by Meta from a staged public URL | uploaded directly to Meta (resumable upload) |
 | Photos, carousels, reel covers | staged public URL | staged public URL |
 | Delete a published post | no | yes |
@@ -239,7 +240,25 @@ accounts that have a role on the app (no App Review, Standard Access).
    the *Expected username*, paste the token, **Save**, then **Verify token**. Verify checks which account the
    token works for, refuses it if it is not the expected one, and stores the account id.
 
-**Facebook Login for Business**
+**Unified Login** (the only setup offered to new Meta apps)
+
+1. On [Meta for Developers](https://developers.facebook.com/apps) create an app owned by a business portfolio,
+   use case *Manage messaging and content on Instagram*. The Instagram professional account must belong to the
+   same business portfolio. Note the **App ID** and **App secret** (App settings › Basic).
+2. **Use cases › Manage messaging & content on Instagram › Customize › API setup with Unified login**:
+   - *Configure your app*: **Create new configuration** (you can drop the ads permissions; the gate needs
+     `instagram_basic`, `instagram_content_publish`, `instagram_manage_comments`, `instagram_manage_messages`),
+     **Use this configuration**, enter an HTTPS redirect URL you control and **Save**. The gate does not use the
+     login URL or webhooks.
+   - *Generate access tokens*: **Add account**, invite the Instagram account as an **Instagram Tester** and
+     accept the invite on instagram.com (*Settings › Website permissions › Apps and websites › Tester
+     invites*). Then **Generate token**, sign in, and copy the token: it is shown only once.
+3. In the gate: *Login flavour* **Facebook Login for Business or Unified Login**, set the *Expected username*,
+   paste the token, the **Meta app id** and the **Meta app secret**, **Save**, then **Verify token**. The gate
+   finds the account through `/me/assigned_instagram_accounts`, does not exchange the token and reads its expiry
+   with `debug_token`; without the app credentials it assumes Meta's default (never expires).
+
+**Facebook Login for Business** (older apps)
 
 1. Connect the Instagram professional account to a Facebook Page (Instagram app or Meta Business Suite).
 2. Create a Meta app (type *Business*) and add **Facebook Login for Business** (and, for DMs, *Messenger*
@@ -255,7 +274,8 @@ accounts that have a role on the app (no App Review, Standard Access).
 **Token refresh**: the worker refreshes a token when it was last refreshed more than 30 days ago or expires
 within 10 days (Instagram Login: `refresh_access_token`, which Meta allows once a token is at least 24 hours
 old; Facebook Login: `fb_exchange_token`, which needs the app id and secret; tokens that never expire, such as
-Page tokens, are left alone). Meta does not report the expiry of Instagram Login tokens, so the gate assumes
+Page tokens and Unified Login tokens, are left alone; a Unified Login token that expires cannot be renewed by
+the gate, which warns 10 days before with `profile.token_refresh_failed`). Meta does not report the expiry of Instagram Login tokens, so the gate assumes
 60 days from when the token was saved or refreshed. A failed refresh is retried after 12 hours and notified
 with `profile.token_refresh_failed`; the profile shows the error and the menu flags it. **Refresh now** on the
 profile does it at once. A token that Meta refuses must be replaced by hand: generate a new one and paste it.
